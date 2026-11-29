@@ -1,0 +1,280 @@
+{
+  "name": "Setup: create data tables",
+  "nodes": [
+    {
+      "id": "a2b53739-b2b9-4f21-a17e-6a3426fb9e51",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -520,
+        -200
+      ],
+      "parameters": {
+        "content": "## Setup\nRun this workflow **once** after importing (click *Execute workflow*). It creates the three data tables the other workflows use, and does nothing if they already exist:\n\n- `demo_orders`: the shop's orders, payment and fulfillment status\n- `demo_mock_payments`: the mock BRL acquirer's and backup processor's authorizations\n- `demo_warehouse_orders`: the mock warehouse's orders",
+        "width": 440,
+        "height": 420,
+        "color": 4
+      }
+    },
+    {
+      "id": "5d883c20-f541-4fba-ab50-548c7bfa6f06",
+      "name": "Run once after import",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "78b2aec1-7781-4ed8-ad15-736ce1161d9c",
+      "name": "Create table: orders",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        0
+      ],
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "demo_orders",
+        "columns": {
+          "column": [
+            {
+              "name": "orderRef",
+              "type": "string"
+            },
+            {
+              "name": "acquirer",
+              "type": "string"
+            },
+            {
+              "name": "paymentId",
+              "type": "string"
+            },
+            {
+              "name": "amount",
+              "type": "number"
+            },
+            {
+              "name": "currency",
+              "type": "string"
+            },
+            {
+              "name": "delivery",
+              "type": "string"
+            },
+            {
+              "name": "email",
+              "type": "string"
+            },
+            {
+              "name": "shipName",
+              "type": "string"
+            },
+            {
+              "name": "shipLine1",
+              "type": "string"
+            },
+            {
+              "name": "shipPostalCode",
+              "type": "string"
+            },
+            {
+              "name": "shipCity",
+              "type": "string"
+            },
+            {
+              "name": "shipCountry",
+              "type": "string"
+            },
+            {
+              "name": "paymentStatus",
+              "type": "string"
+            },
+            {
+              "name": "fulfillmentStatus",
+              "type": "string"
+            },
+            {
+              "name": "warehouseOrderId",
+              "type": "string"
+            },
+            {
+              "name": "carrier",
+              "type": "string"
+            },
+            {
+              "name": "trackingNumber",
+              "type": "string"
+            },
+            {
+              "name": "capturedAt",
+              "type": "date"
+            },
+            {
+              "name": "note",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      }
+    },
+    {
+      "id": "51d9ec98-747c-4372-a5a8-98ef1bde2b59",
+      "name": "Create table: mock_processor_payments",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        0
+      ],
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "demo_mock_payments",
+        "columns": {
+          "column": [
+            {
+              "name": "authId",
+              "type": "string"
+            },
+            {
+              "name": "processor",
+              "type": "string"
+            },
+            {
+              "name": "merchantReference",
+              "type": "string"
+            },
+            {
+              "name": "amountValue",
+              "type": "number"
+            },
+            {
+              "name": "currency",
+              "type": "string"
+            },
+            {
+              "name": "status",
+              "type": "string"
+            },
+            {
+              "name": "availableAt",
+              "type": "date"
+            },
+            {
+              "name": "riskScore",
+              "type": "number"
+            },
+            {
+              "name": "reason",
+              "type": "string"
+            },
+            {
+              "name": "merchantData",
+              "type": "string"
+            },
+            {
+              "name": "notificationUrl",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      }
+    },
+    {
+      "id": "541a0305-0bc3-4dc2-a162-091080ece392",
+      "name": "Create table: warehouse_orders",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        0
+      ],
+      "parameters": {
+        "resource": "table",
+        "operation": "create",
+        "tableName": "demo_warehouse_orders",
+        "columns": {
+          "column": [
+            {
+              "name": "merchantOrderRef",
+              "type": "string"
+            },
+            {
+              "name": "warehouseOrderId",
+              "type": "string"
+            },
+            {
+              "name": "delivery",
+              "type": "string"
+            },
+            {
+              "name": "status",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {
+          "createIfNotExists": true
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Run once after import": {
+      "main": [
+        [
+          {
+            "node": "Create table: orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create table: orders": {
+      "main": [
+        [
+          {
+            "node": "Create table: mock_processor_payments",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Create table: mock_processor_payments": {
+      "main": [
+        [
+          {
+            "node": "Create table: warehouse_orders",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

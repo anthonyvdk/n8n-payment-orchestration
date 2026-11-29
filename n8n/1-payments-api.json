@@ -160,7 +160,7 @@
       ],
       "parameters": {
         "content": "### 2 · Authorize (manual capture) + retry / failover loop",
-        "width": 2380,
+        "width": 2620,
         "height": 680,
         "color": 7
       }
@@ -199,8 +199,182 @@
         440
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// ===== Retry + failover policy (edit here) =====\nconst CONFIG = {\n  maxAttempts: 3,       // total attempts across all processors, only for retryable declines\n  retryWaitSeconds: 2,  // keep short: n8n Cloud caps execution time\n  failover: {\n    enabled: true,\n    backupAcquirer: 'mock_backup',\n    // Retryable declines get this many attempts on the primary before failing over.\n    // 1 = fail over straight after the first retryable decline.\n    primaryAttemptsBeforeFailover: 1,\n  },\n};\n// ===============================================\n\nconst input = $input.first().json;\nconst b = input.body || {};\nconst ctx = {\n  orderRef: String(b.orderRef || ''),\n  acquirer: b.acquirer,          // processor for the current attempt (changes on failover)\n  primaryAcquirer: b.acquirer,   // processor chosen by routing\n  amount: Number(b.amount),\n  currency: String(b.currency || '').toUpperCase(),\n  email: String(b.email || ''),\n  name: String(b.name || ''),\n  preAuthRisk: ['allow', 'hold'].includes(b.preAuthRisk) ? b.preAuthRisk : 'allow',\n  paymentMethod: String(b.paymentMethod || ''),\n  retryPaymentMethod: b.retryPaymentMethod ? String(b.retryPaymentMethod) : null,\n  maxAttempts: CONFIG.maxAttempts,\n  retryWaitSeconds: CONFIG.retryWaitSeconds,\n  failoverEnabled: CONFIG.failover.enabled,\n  backupAcquirer: CONFIG.failover.backupAcquirer,\n  primaryAttemptsBeforeFailover: CONFIG.failover.primaryAttemptsBeforeFailover,\n  failover: null,\n  baseUrl: baseUrlFrom(input),\n};\n\nif (!ctx.orderRef || !Number.isInteger(ctx.amount) || ctx.amount <= 0 || !ctx.paymentMethod) {\n  throw new Error('Invalid pay request: orderRef, integer amount and paymentMethod are required');\n}\nif (!['stripe', 'mock_brl'].includes(ctx.acquirer)) {\n  throw new Error(`Unknown acquirer \"${ctx.acquirer}\"`);\n}\n\n// Order details for fulfillment. They travel with the payment (Stripe: shipping + metadata;\n// mock processors: merchantData) so the fulfillment workflow has them once it's captured.\nconst sh = b.shipping || {};\nconst str = (v) => String(v ?? '').trim().slice(0, 100);\nctx.delivery = b.delivery === 'express' ? 'express' : 'standard';\nctx.shipping = {\n  name: str(sh.name) || ctx.name || 'Shopper',\n  line1: str(sh.line1),\n  city: str(sh.city),\n  postalCode: str(sh.postalCode),\n  country: str(sh.country).toUpperCase(),\n};\nif (!ctx.shipping.line1 || !ctx.shipping.city || !ctx.shipping.postalCode || !/^[A-Z]{2}$/.test(ctx.shipping.country)) {\n  throw new Error('Invalid pay request: shipping line1, city, postalCode and a 2-letter country are required');\n}\n\nreturn [{ json: { ...ctx, attempt: 0, attempts: [], paymentId: null } }];"
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// ===== Retry + failover policy (edit here) =====\nconst CONFIG = {\n  maxAttempts: 3,       // total attempts across all processors, only for retryable declines\n  retryWaitSeconds: 2,  // keep short: n8n Cloud caps execution time\n  failover: {\n    enabled: true,\n    backupAcquirer: 'mock_backup',\n    // Retryable declines get this many attempts on the primary before failing over.\n    // 1 = fail over straight after the first retryable decline.\n    primaryAttemptsBeforeFailover: 1,\n  },\n};\n// ===============================================\n\nconst input = $input.first().json;\nconst b = input.body || {};\nconst ctx = {\n  orderRef: String(b.orderRef || ''),\n  acquirer: b.acquirer,          // processor for the current attempt (changes on failover)\n  primaryAcquirer: b.acquirer,   // processor chosen by routing\n  amount: Number(b.amount),\n  currency: String(b.currency || '').toUpperCase(),\n  email: String(b.email || ''),\n  name: String(b.name || ''),\n  preAuthRisk: ['allow', 'hold'].includes(b.preAuthRisk) ? b.preAuthRisk : 'allow',\n  paymentMethod: String(b.paymentMethod || ''),\n  retryPaymentMethod: b.retryPaymentMethod ? String(b.retryPaymentMethod) : null,\n  maxAttempts: CONFIG.maxAttempts,\n  retryWaitSeconds: CONFIG.retryWaitSeconds,\n  failoverEnabled: CONFIG.failover.enabled,\n  backupAcquirer: CONFIG.failover.backupAcquirer,\n  primaryAttemptsBeforeFailover: CONFIG.failover.primaryAttemptsBeforeFailover,\n  failover: null,\n  baseUrl: baseUrlFrom(input),\n};\n\nif (!ctx.orderRef || !Number.isInteger(ctx.amount) || ctx.amount <= 0 || !ctx.paymentMethod) {\n  throw new Error('Invalid pay request: orderRef, integer amount and paymentMethod are required');\n}\nif (!['stripe', 'mock_brl'].includes(ctx.acquirer)) {\n  throw new Error(`Unknown acquirer \"${ctx.acquirer}\"`);\n}\n\n// Order details for fulfillment. The next node stores them in the `demo_orders` data table,\n// which fulfillment reads once the payment is captured. Stripe also gets the shipping\n// address on the PaymentIntent, where Radar uses it as a fraud signal.\nconst sh = b.shipping || {};\nconst str = (v) => String(v ?? '').trim().slice(0, 100);\nctx.delivery = b.delivery === 'express' ? 'express' : 'standard';\nctx.shipping = {\n  name: str(sh.name) || ctx.name || 'Shopper',\n  line1: str(sh.line1),\n  city: str(sh.city),\n  postalCode: str(sh.postalCode),\n  country: str(sh.country).toUpperCase(),\n};\nif (!ctx.shipping.line1 || !ctx.shipping.city || !ctx.shipping.postalCode || !/^[A-Z]{2}$/.test(ctx.shipping.country)) {\n  throw new Error('Invalid pay request: shipping line1, city, postalCode and a 2-letter country are required');\n}\n\nreturn [{ json: { ...ctx, attempt: 0, attempts: [], paymentId: null } }];"
       }
+    },
+    {
+      "id": "2ffcdb88-6c36-481a-a508-d63f6ac5a981",
+      "name": "Orders: save order",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        360,
+        280
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "upsert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_orders",
+          "cachedResultName": "demo_orders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $json.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderRef": "={{ $json.orderRef }}",
+            "acquirer": "={{ $json.acquirer }}",
+            "amount": "={{ $json.amount }}",
+            "currency": "={{ $json.currency }}",
+            "delivery": "={{ $json.delivery }}",
+            "email": "={{ $json.email }}",
+            "shipName": "={{ $json.shipping.name }}",
+            "shipLine1": "={{ $json.shipping.line1 }}",
+            "shipPostalCode": "={{ $json.shipping.postalCode }}",
+            "shipCity": "={{ $json.shipping.city }}",
+            "shipCountry": "={{ $json.shipping.country }}",
+            "paymentStatus": "processing"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "orderRef",
+              "displayName": "orderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "acquirer",
+              "displayName": "acquirer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "amount",
+              "displayName": "amount",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "currency",
+              "displayName": "currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "delivery",
+              "displayName": "delivery",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "email",
+              "displayName": "email",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "shipName",
+              "displayName": "shipName",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "shipLine1",
+              "displayName": "shipLine1",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "shipPostalCode",
+              "displayName": "shipPostalCode",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "shipCity",
+              "displayName": "shipCity",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "shipCountry",
+              "displayName": "shipCountry",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "paymentStatus",
+              "displayName": "paymentStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      },
+      "notes": "Source of truth for the order",
+      "notesInFlow": true
     },
     {
       "id": "f23738f6-0c1a-4793-a1f8-efb70cd33961",
@@ -212,7 +386,7 @@
         440
       ],
       "parameters": {
-        "jsCode": "// Runs before every authorization attempt: the first try, each retry and a failover.\n// The full payment state travels in the item, so the loop needs no external storage.\nconst s = { ...$input.first().json };\ns.attempt += 1;\n\nif (s.nextAcquirer && s.nextAcquirer !== s.acquirer) {\n  // Failover: the primary's PaymentIntent / authId stays behind for reference.\n  s.primaryPaymentId = s.paymentId;\n  s.paymentId = null;\n  s.acquirer = s.nextAcquirer;\n}\ndelete s.nextAcquirer;\n\ns.paymentMethodForAttempt = s.attempt > 1 && s.retryPaymentMethod && s.acquirer === s.primaryAcquirer\n  ? s.retryPaymentMethod\n  : s.paymentMethod;\n// A new key per attempt: reusing a key would make Stripe replay the first decline.\ns.idempotencyKey = `${s.orderRef}-auth-${s.attempt}`;\nreturn [{ json: s }];"
+        "jsCode": "// Runs before every authorization attempt: the first try, each retry and a failover.\n// The full payment state travels in the item, so the loop needs no external storage.\n// First attempt: the input is the orders-table row, so start from the prepared order.\nconst prev = $input.first().json;\nconst s = { ...(Array.isArray(prev.attempts) ? prev : $('Pay: prepare order').first().json) };\ns.attempt += 1;\n\nif (s.nextAcquirer && s.nextAcquirer !== s.acquirer) {\n  // Failover: the primary's PaymentIntent / authId stays behind for reference.\n  s.primaryPaymentId = s.paymentId;\n  s.paymentId = null;\n  s.acquirer = s.nextAcquirer;\n}\ndelete s.nextAcquirer;\n\ns.paymentMethodForAttempt = s.attempt > 1 && s.retryPaymentMethod && s.acquirer === s.primaryAcquirer\n  ? s.retryPaymentMethod\n  : s.paymentMethod;\n// A new key per attempt: reusing a key would make Stripe replay the first decline.\ns.idempotencyKey = `${s.orderRef}-auth-${s.attempt}`;\nreturn [{ json: s }];"
       }
     },
     {
@@ -301,14 +475,6 @@
             {
               "name": "metadata[pre_auth_risk]",
               "value": "={{ $json.preAuthRisk }}"
-            },
-            {
-              "name": "metadata[delivery_option]",
-              "value": "={{ $json.delivery }}"
-            },
-            {
-              "name": "metadata[shopper_email]",
-              "value": "={{ $json.email }}"
             },
             {
               "name": "shipping[name]",
@@ -437,7 +603,7 @@
         "sendBody": true,
         "contentType": "json",
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'scheme', token: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk, email: $json.email, delivery: $json.delivery, shipping: $json.shipping } }) }}",
+        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'scheme', token: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk } }) }}",
         "options": {
           "response": {
             "response": {
@@ -474,7 +640,7 @@
         "sendBody": true,
         "contentType": "json",
         "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'forwarded', reference: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk, failedOverFrom: $json.primaryAcquirer, email: $json.email, delivery: $json.delivery, shipping: $json.shipping } }) }}",
+        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'forwarded', reference: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk, failedOverFrom: $json.primaryAcquirer } }) }}",
         "options": {
           "response": {
             "response": {
@@ -565,6 +731,81 @@
         "respondWith": "firstIncomingItem",
         "options": {}
       }
+    },
+    {
+      "id": "b93eade5-fba1-467d-a218-4d772c6d03f8",
+      "name": "Orders: record payment result",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2300,
+        440
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_orders",
+          "cachedResultName": "demo_orders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $json.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "acquirer": "={{ $json.acquirer }}",
+            "paymentId": "={{ $json.paymentId || '' }}",
+            "paymentStatus": "={{ $json.outcome }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "acquirer",
+              "displayName": "acquirer",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "paymentId",
+              "displayName": "paymentId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "paymentStatus",
+              "displayName": "paymentStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      },
+      "notes": "After responding, so the shop isn't kept waiting",
+      "notesInFlow": true
     },
     {
       "id": "251a7177-921a-4407-a1ed-e9b2dee88c27",
@@ -819,6 +1060,17 @@
       "main": [
         [
           {
+            "node": "Orders: save order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders: save order": {
+      "main": [
+        [
+          {
             "node": "Prepare attempt",
             "type": "main",
             "index": 0
@@ -958,6 +1210,17 @@
         [
           {
             "node": "Respond: pay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond: pay": {
+      "main": [
+        [
+          {
+            "node": "Orders: record payment result",
             "type": "main",
             "index": 0
           }

@@ -8,65 +8,168 @@
       "typeVersion": 1,
       "position": [
         -520,
-        -360
+        -560
       ],
       "parameters": {
-        "content": "## Mock services\nStand-ins for external parties so the whole flow runs without extra sandbox accounts.\n\n### Mock BRL acquirer\nBehaves like a real acquirer API: ISO 8583 response codes, an `authId` per authorization, capture/cancel, and **asynchronous notifications** to the merchant's `notificationUrl`.\n\nThe card token selects the outcome (see **Mock: authorize**). Each retry takes the next code, so `mock_issuer_unavailable_once` fails with 91 and then approves.\n\nTo use a real BRL acquirer (e.g. Mercado Pago, EBANX) replace the calls in the other two workflows; the normalizers are the only place that knows the acquirer's format.\n\n### Mock backup processor\n`POST /webhook/mock-backup/authorize`: the failover target after a retryable decline at Stripe or the BRL acquirer. Approves everything (see **Backup processor: authorize**) and shares the capture/cancel/status endpoints. In production the backup needs the card via a network token or vault forwarding.\n\n### Mock risk API\n`POST /webhook/mock-risk/score` → `{ score, reasons }`. Test triggers: email `review@…` (65) and `block@…` (92).\n\nState is kept in workflow static data, which n8n only saves for **production** executions, so publish/activate this workflow and call the production URLs.",
+        "content": "## Mock services\nStand-ins for external parties so the whole flow runs without extra sandbox accounts.\n\n### Mock BRL acquirer\nBehaves like a real acquirer API: ISO 8583 response codes, an `authId` per authorization, capture/cancel, and **asynchronous notifications** to the merchant's `notificationUrl`.\n\nThe card token selects the outcome (see **Mock: authorize**). Each retry takes the next code, so `mock_issuer_unavailable_once` fails with 91 and then approves.\n\nTo use a real BRL acquirer (e.g. Mercado Pago, EBANX) replace the calls in the other workflows; the normalizers are the only place that knows the acquirer's format.\n\n### Mock backup processor\n`POST /webhook/mock-backup/authorize`: the failover target after a retryable decline at Stripe or the BRL acquirer. Approves everything (see **Backup processor: authorize**) and shares the capture/cancel/status endpoints. In production the backup needs the card via a network token or vault forwarding.\n\n### Mock risk API\n`POST /webhook/mock-risk/score` → `{ score, reasons }`. Test triggers: email `review@…` (65) and `block@…` (92).\n\n### State\nAuthorizations live in the `demo_mock_payments` data table. Code nodes decide; Data Table nodes read and write. The write happens before the response, so a capture that follows straight after always finds the authorization.",
         "width": 440,
-        "height": 1420,
+        "height": 1620,
         "color": 4
       }
     },
     {
-      "id": "c1c79248-c9a5-4190-a046-fb7caed0cf1e",
-      "name": "Webhook: authorize",
-      "type": "n8n-nodes-base.webhook",
-      "typeVersion": 2,
-      "position": [
-        0,
-        -60
-      ],
-      "webhookId": "0c69be4e-dfe8-4e15-a305-74ffb837f0cf",
-      "parameters": {
-        "httpMethod": "POST",
-        "path": "mock-acquirer/authorize",
-        "authentication": "headerAuth",
-        "responseMode": "responseNode",
-        "options": {}
-      },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "orchestratorKeyCred",
-          "name": "Orchestrator API key"
-        }
-      }
-    },
-    {
-      "id": "b917cd63-ab47-4bb2-a174-f06583942b2c",
-      "name": "Mock: authorize",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
-      "position": [
-        240,
-        -60
-      ],
-      "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Simulated BRL acquirer. The \"card token\" picks a scenario; each attempt takes the next\n// response code (the last one repeats), so retries can be tested. 'P' means pending:\n// the result follows later as a notification, like a real asynchronous acquirer.\n\n// ===== Scenarios (edit here) =====\nconst SCENARIOS = {\n  mock_approve:                 { codes: ['00'] },\n  mock_insufficient_funds:      { codes: ['51'] },\n  mock_do_not_honor:            { codes: ['05'] },\n  mock_stolen_card:             { codes: ['43'] },\n  mock_expired_card:            { codes: ['54'] },\n  mock_issuer_unavailable:      { codes: ['91'] },\n  mock_issuer_unavailable_once: { codes: ['91', '00'] },\n  mock_pending_approve:         { codes: ['P'], notifyAfterSeconds: 6 },\n  mock_high_risk:               { codes: ['00'], riskScore: 88 },\n};\nconst MESSAGES = {\n  '00': 'Approved', '05': 'Do not honor', '14': 'Invalid card number', '43': 'Stolen card, pick up',\n  '51': 'Insufficient funds', '54': 'Expired card', '91': 'Issuer or switch inoperative',\n  P: 'Pending issuer confirmation',\n};\nconst DEFAULT_RISK_SCORE = 12;\nconst DEFAULT_NOTIFY_AFTER_SECONDS = 2;\n// =================================\n\nconst input = $input.first().json;\nconst req = input.body || {};\nconst token = req.paymentMethod?.token;\nconst scenario = SCENARIOS[token] || { codes: ['14'] };\nconst attempt = Math.max(1, Number(req.attempt) || 1);\nconst code = scenario.codes[Math.min(attempt, scenario.codes.length) - 1];\nconst accepted = code === '00' || code === 'P';\nconst now = Date.now();\n\nlet authId = null;\nlet notification = null;\n\nif (accepted) {\n  authId = `mock_auth_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`;\n  const notifyAfter = scenario.notifyAfterSeconds ?? DEFAULT_NOTIFY_AFTER_SECONDS;\n  const riskScore = scenario.riskScore ?? DEFAULT_RISK_SCORE;\n\n  // Demo-grade storage: workflow static data (saved when a production execution ends).\n  const store = $getWorkflowStaticData('global');\n  store.payments = store.payments || {};\n  store.payments[authId] = {\n    authId,\n    processor: 'mock_brl',\n    merchantReference: req.merchantReference,\n    amount: req.amount,\n    merchantData: req.merchantData || {},\n    notificationUrl: req.notificationUrl,\n    status: 'authorized',\n    // Until this moment the status endpoint reports \"pending\".\n    availableAt: code === 'P' ? now + notifyAfter * 1000 : now,\n    riskScore,\n    history: [{ status: code === 'P' ? 'pending' : 'authorized', at: new Date(now).toISOString() }],\n  };\n  const ids = Object.keys(store.payments);\n  for (const old of ids.slice(0, Math.max(0, ids.length - 200))) delete store.payments[old];\n\n  notification = {\n    delaySeconds: notifyAfter,\n    notificationUrl: req.notificationUrl,\n    payload: {\n      eventId: `evt_${authId}`,\n      eventCode: 'AUTHORISATION',\n      processor: 'mock_brl',\n      success: true,\n      authId,\n      merchantReference: req.merchantReference,\n      amount: req.amount,\n      responseCode: '00',\n      acquirerRiskScore: riskScore,\n      merchantData: req.merchantData || {},\n    },\n  };\n}\n\nreturn [{\n  json: {\n    response: {\n      authId,\n      merchantReference: req.merchantReference,\n      status: code === '00' ? 'approved' : code === 'P' ? 'pending' : 'declined',\n      responseCode: code === 'P' ? null : code,\n      message: MESSAGES[code] || 'Declined',\n    },\n    notification,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
-      }
-    },
-    {
-      "id": "cbae749d-b505-4716-a89b-d8e7c98afad2",
-      "name": "Respond: authorize",
-      "type": "n8n-nodes-base.respondToWebhook",
-      "typeVersion": 1.1,
+      "id": "1b8acc19-cae9-4e2a-a53c-825d5b7a9fbd",
+      "name": "Store authorization?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
       "position": [
         480,
-        -60
+        -480
       ],
       "parameters": {
-        "respondWith": "json",
-        "responseBody": "={{ JSON.stringify($json.response) }}",
-        "options": {}
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.store ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "0ccdeecf-cfae-4522-ad3d-40861606ca31",
+      "name": "Store: save authorization",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        720,
+        -480
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_mock_payments",
+          "cachedResultName": "demo_mock_payments"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "authId": "={{ $json.store.authId }}",
+            "processor": "={{ $json.store.processor }}",
+            "merchantReference": "={{ $json.store.merchantReference }}",
+            "amountValue": "={{ $json.store.amountValue }}",
+            "currency": "={{ $json.store.currency }}",
+            "status": "={{ $json.store.status }}",
+            "availableAt": "={{ $json.store.availableAt }}",
+            "riskScore": "={{ $json.store.riskScore }}",
+            "merchantData": "={{ $json.store.merchantData }}",
+            "notificationUrl": "={{ $json.store.notificationUrl }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "authId",
+              "displayName": "authId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "processor",
+              "displayName": "processor",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "merchantReference",
+              "displayName": "merchantReference",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "amountValue",
+              "displayName": "amountValue",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "currency",
+              "displayName": "currency",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "availableAt",
+              "displayName": "availableAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "date",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "riskScore",
+              "displayName": "riskScore",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "number",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "merchantData",
+              "displayName": "merchantData",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "notificationUrl",
+              "displayName": "notificationUrl",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
       }
     },
     {
@@ -155,7 +258,7 @@
         -300
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Simulated BACKUP processor. The orchestrator sends payments here after a retryable\n// decline at the primary (Stripe or the BRL acquirer). For the demo it approves every\n// authorization, so failover can be followed end to end.\n//\n// In production this hop needs the card again, in a form this processor accepts: a\n// network token, or a vault that forwards the card (e.g. Stripe's Vault and Forward).\n// A Stripe pm_... token or another acquirer's token can't be charged here; the mock\n// just records the forwarded reference.\n\n// ===== Backup behaviour (edit here) =====\nconst APPROVE_ALL = true;      // set false to answer 91 (issuer unavailable) instead\nconst RISK_SCORE = 15;\nconst NOTIFY_AFTER_SECONDS = 2;\n// ========================================\n\nconst input = $input.first().json;\nconst req = input.body || {};\nconst now = Date.now();\nconst approved = APPROVE_ALL;\nlet authId = null;\nlet notification = null;\n\nif (approved) {\n  authId = `bkp_auth_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`;\n  // Same demo store as the BRL acquirer, so the shared capture/cancel/status endpoints work.\n  const store = $getWorkflowStaticData('global');\n  store.payments = store.payments || {};\n  store.payments[authId] = {\n    authId,\n    processor: 'mock_backup',\n    merchantReference: req.merchantReference,\n    amount: req.amount,\n    forwardedReference: req.paymentMethod?.reference || null,\n    merchantData: req.merchantData || {},\n    notificationUrl: req.notificationUrl,\n    status: 'authorized',\n    availableAt: now,\n    riskScore: RISK_SCORE,\n    history: [{ status: 'authorized', at: new Date(now).toISOString() }],\n  };\n  const ids = Object.keys(store.payments);\n  for (const old of ids.slice(0, Math.max(0, ids.length - 200))) delete store.payments[old];\n\n  notification = {\n    delaySeconds: NOTIFY_AFTER_SECONDS,\n    notificationUrl: req.notificationUrl,\n    payload: {\n      eventId: `evt_${authId}`,\n      eventCode: 'AUTHORISATION',\n      processor: 'mock_backup',\n      success: true,\n      authId,\n      merchantReference: req.merchantReference,\n      amount: req.amount,\n      responseCode: '00',\n      acquirerRiskScore: RISK_SCORE,\n      merchantData: req.merchantData || {},\n    },\n  };\n}\n\nreturn [{\n  json: {\n    response: {\n      authId,\n      merchantReference: req.merchantReference,\n      status: approved ? 'approved' : 'declined',\n      responseCode: approved ? '00' : '91',\n      message: approved ? 'Approved' : 'Issuer or switch inoperative',\n    },\n    notification,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Simulated BACKUP processor. The orchestrator sends payments here after a retryable\n// decline at the primary (Stripe or the BRL acquirer). For the demo it approves every\n// authorization, so failover can be followed end to end.\n//\n// In production this hop needs the card again, in a form this processor accepts: a\n// network token, or a vault that forwards the card (e.g. Stripe's Vault and Forward).\n// A Stripe pm_... token or another acquirer's token can't be charged here; the mock\n// just records the forwarded reference.\n\n// ===== Backup behaviour (edit here) =====\nconst APPROVE_ALL = true;      // set false to answer 91 (issuer unavailable) instead\nconst RISK_SCORE = 15;\nconst NOTIFY_AFTER_SECONDS = 2;\n// ========================================\n\nconst input = $input.first().json;\nconst req = input.body || {};\nconst now = Date.now();\nconst approved = APPROVE_ALL;\nlet authId = null;\nlet notification = null;\nlet store = null; // row to save, only for approved authorizations\n\nif (approved) {\n  authId = `bkp_auth_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`;\n  // Same table as the BRL acquirer, so the shared capture/cancel/status endpoints work.\n  store = {\n    authId,\n    processor: 'mock_backup',\n    merchantReference: req.merchantReference,\n    amountValue: req.amount?.value,\n    currency: req.amount?.currency,\n    merchantData: JSON.stringify(req.merchantData || {}),\n    notificationUrl: req.notificationUrl,\n    status: 'authorized',\n    availableAt: new Date(now).toISOString(),\n    riskScore: RISK_SCORE,\n  };\n\n  notification = {\n    delaySeconds: NOTIFY_AFTER_SECONDS,\n    notificationUrl: req.notificationUrl,\n    payload: {\n      eventId: `evt_${authId}`,\n      eventCode: 'AUTHORISATION',\n      processor: 'mock_backup',\n      success: true,\n      authId,\n      merchantReference: req.merchantReference,\n      amount: req.amount,\n      responseCode: '00',\n      acquirerRiskScore: RISK_SCORE,\n      merchantData: req.merchantData || {},\n    },\n  };\n}\n\nreturn [{\n  json: {\n    response: {\n      authId,\n      merchantReference: req.merchantReference,\n      status: approved ? 'approved' : 'declined',\n      responseCode: approved ? '00' : '91',\n      message: approved ? 'Approved' : 'Issuer or switch inoperative',\n    },\n    notification,\n    store,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
       }
     },
     {
@@ -166,6 +269,58 @@
       "position": [
         480,
         -300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.response) }}",
+        "options": {}
+      }
+    },
+    {
+      "id": "c1c79248-c9a5-4190-a046-fb7caed0cf1e",
+      "name": "Webhook: authorize",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -60
+      ],
+      "webhookId": "0c69be4e-dfe8-4e15-a305-74ffb837f0cf",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mock-acquirer/authorize",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "b917cd63-ab47-4bb2-a174-f06583942b2c",
+      "name": "Mock: authorize",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Simulated BRL acquirer. The \"card token\" picks a scenario; each attempt takes the next\n// response code (the last one repeats), so retries can be tested. 'P' means pending:\n// the result follows later as a notification, like a real asynchronous acquirer.\n\n// ===== Scenarios (edit here) =====\nconst SCENARIOS = {\n  mock_approve:                 { codes: ['00'] },\n  mock_insufficient_funds:      { codes: ['51'] },\n  mock_do_not_honor:            { codes: ['05'] },\n  mock_stolen_card:             { codes: ['43'] },\n  mock_expired_card:            { codes: ['54'] },\n  mock_issuer_unavailable:      { codes: ['91'] },\n  mock_issuer_unavailable_once: { codes: ['91', '00'] },\n  mock_pending_approve:         { codes: ['P'], notifyAfterSeconds: 6 },\n  mock_high_risk:               { codes: ['00'], riskScore: 88 },\n};\nconst MESSAGES = {\n  '00': 'Approved', '05': 'Do not honor', '14': 'Invalid card number', '43': 'Stolen card, pick up',\n  '51': 'Insufficient funds', '54': 'Expired card', '91': 'Issuer or switch inoperative',\n  P: 'Pending issuer confirmation',\n};\nconst DEFAULT_RISK_SCORE = 12;\nconst DEFAULT_NOTIFY_AFTER_SECONDS = 2;\n// =================================\n\nconst input = $input.first().json;\nconst req = input.body || {};\nconst token = req.paymentMethod?.token;\nconst scenario = SCENARIOS[token] || { codes: ['14'] };\nconst attempt = Math.max(1, Number(req.attempt) || 1);\nconst code = scenario.codes[Math.min(attempt, scenario.codes.length) - 1];\nconst accepted = code === '00' || code === 'P';\nconst now = Date.now();\n\nlet authId = null;\nlet notification = null;\nlet store = null; // row to save, only for accepted authorizations\n\nif (accepted) {\n  authId = `mock_auth_${now.toString(36)}${Math.random().toString(36).slice(2, 8)}`;\n  const notifyAfter = scenario.notifyAfterSeconds ?? DEFAULT_NOTIFY_AFTER_SECONDS;\n  const riskScore = scenario.riskScore ?? DEFAULT_RISK_SCORE;\n\n  // The row the \"Store: save authorization\" node writes to the demo_mock_payments table.\n  store = {\n    authId,\n    processor: 'mock_brl',\n    merchantReference: req.merchantReference,\n    amountValue: req.amount?.value,\n    currency: req.amount?.currency,\n    merchantData: JSON.stringify(req.merchantData || {}),\n    notificationUrl: req.notificationUrl,\n    status: 'authorized',\n    // Until this moment the status endpoint reports \"pending\".\n    availableAt: new Date(code === 'P' ? now + notifyAfter * 1000 : now).toISOString(),\n    riskScore,\n  };\n\n  notification = {\n    delaySeconds: notifyAfter,\n    notificationUrl: req.notificationUrl,\n    payload: {\n      eventId: `evt_${authId}`,\n      eventCode: 'AUTHORISATION',\n      processor: 'mock_brl',\n      success: true,\n      authId,\n      merchantReference: req.merchantReference,\n      amount: req.amount,\n      responseCode: '00',\n      acquirerRiskScore: riskScore,\n      merchantData: req.merchantData || {},\n    },\n  };\n}\n\nreturn [{\n  json: {\n    response: {\n      authId,\n      merchantReference: req.merchantReference,\n      status: code === '00' ? 'approved' : code === 'P' ? 'pending' : 'declined',\n      responseCode: code === 'P' ? null : code,\n      message: MESSAGES[code] || 'Declined',\n    },\n    notification,\n    store,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+      }
+    },
+    {
+      "id": "cbae749d-b505-4716-a89b-d8e7c98afad2",
+      "name": "Respond: authorize",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        -60
       ],
       "parameters": {
         "respondWith": "json",
@@ -254,7 +409,7 @@
       "typeVersion": 2,
       "position": [
         0,
-        440
+        460
       ],
       "webhookId": "92e8e12a-5692-49fb-a9ec-80ce2947ffc1",
       "parameters": {
@@ -272,16 +427,126 @@
       }
     },
     {
+      "id": "c8ca2a55-d582-438e-ad4c-8ebf5ae2ddf2",
+      "name": "Store: find payment",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        460
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_mock_payments",
+          "cachedResultName": "demo_mock_payments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "authId",
+              "condition": "eq",
+              "keyValue": "={{ $json.body.authId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
       "id": "8df19ed9-4f10-44f4-ad9d-a3b0803b405a",
       "name": "Mock: capture/cancel/hold",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        240,
-        440
+        480,
+        460
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Capture, cancel or hold an authorization at a mock processor (BRL acquirer or backup).\n// A capture is confirmed later with a CAPTURE notification, like a real acquirer.\nconst input = $input.first().json;\nconst req = input.body || {};\nconst NEXT = { capture: 'captured', cancel: 'canceled', hold: 'held_for_review' };\nconst store = $getWorkflowStaticData('global');\nconst p = store.payments?.[req.authId];\n\nif (!p) {\n  return [{ json: { statusCode: 404, body: { error: `Unknown authId ${req.authId}` } } }];\n}\nif (!NEXT[req.action]) {\n  return [{ json: { statusCode: 400, body: { error: `Unknown action ${req.action}` } } }];\n}\nif (!['authorized', 'held_for_review'].includes(p.status)) {\n  return [{ json: { statusCode: 409, body: { error: `Payment is ${p.status}, cannot ${req.action}` } } }];\n}\n\np.status = NEXT[req.action];\np.reason = req.reason || null;\np.history.push({ status: p.status, reason: p.reason, at: new Date().toISOString() });\n\nconst notification = p.status === 'captured' && p.notificationUrl\n  ? {\n      delaySeconds: 1,\n      notificationUrl: p.notificationUrl,\n      payload: {\n        eventId: `evt_cap_${p.authId}`,\n        eventCode: 'CAPTURE',\n        processor: p.processor || 'mock_brl',\n        success: true,\n        authId: p.authId,\n        merchantReference: p.merchantReference,\n        amount: p.amount,\n        merchantData: p.merchantData || {},\n      },\n    }\n  : null;\n\nreturn [{\n  json: {\n    statusCode: 200,\n    body: { authId: p.authId, status: p.status },\n    notification,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Capture, cancel or hold an authorization at a mock processor (BRL acquirer or backup).\n// Input: the payment row from \"Store: find payment\" (empty if unknown). The next nodes\n// save the new status and, for a capture, send a CAPTURE notification like a real acquirer.\nconst req = $('Webhook: modify').first().json.body || {};\nconst p = $input.first().json;\nconst NEXT = { capture: 'captured', cancel: 'canceled', hold: 'held_for_review' };\nconst reply = (statusCode, body, extra = {}) => [{ json: { statusCode, body, update: null, notification: null, ...extra } }];\n\nif (!p.authId) return reply(404, { error: `Unknown authId ${req.authId}` });\nif (!NEXT[req.action]) return reply(400, { error: `Unknown action ${req.action}` });\nif (!['authorized', 'held_for_review'].includes(p.status)) {\n  return reply(409, { error: `Payment is ${p.status}, cannot ${req.action}` });\n}\n\nconst status = NEXT[req.action];\nconst notification = status === 'captured' && p.notificationUrl\n  ? {\n      delaySeconds: 1,\n      notificationUrl: p.notificationUrl,\n      payload: {\n        eventId: `evt_cap_${p.authId}`,\n        eventCode: 'CAPTURE',\n        processor: p.processor || 'mock_brl',\n        success: true,\n        authId: p.authId,\n        merchantReference: p.merchantReference,\n        amount: { value: p.amountValue, currency: p.currency },\n        merchantData: JSON.parse(p.merchantData || '{}'),\n      },\n    }\n  : null;\n\nreturn reply(200, { authId: p.authId, status }, {\n  update: { authId: p.authId, status, reason: req.reason || '' },\n  notification,\n  baseUrl: baseUrlFrom($('Webhook: modify').first().json),\n});"
+      }
+    },
+    {
+      "id": "2168e23b-d6f4-4607-a0ce-6c2e6043decb",
+      "name": "Save change?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        720,
+        380
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.update ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "26fcfe8e-dc0f-41f4-aff0-98bf4a84c0b1",
+      "name": "Store: update payment",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        380
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_mock_payments",
+          "cachedResultName": "demo_mock_payments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "authId",
+              "condition": "eq",
+              "keyValue": "={{ $json.update.authId }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "status": "={{ $json.update.status }}",
+            "reason": "={{ $json.update.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "reason",
+              "displayName": "reason",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
       }
     },
     {
@@ -290,8 +555,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        480,
-        440
+        720,
+        560
       ],
       "parameters": {
         "respondWith": "json",
@@ -308,7 +573,7 @@
       "typeVersion": 2,
       "position": [
         0,
-        660
+        760
       ],
       "webhookId": "703eee5e-a748-48ac-a6e5-40ee0b02eb0d",
       "parameters": {
@@ -326,16 +591,49 @@
       }
     },
     {
+      "id": "421cda34-fa3d-40ed-a23d-72debfe43539",
+      "name": "Store: find payment (status)",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        240,
+        760
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_mock_payments",
+          "cachedResultName": "demo_mock_payments"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "authId",
+              "condition": "eq",
+              "keyValue": "={{ $json.body.authId }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
       "id": "587ee73f-2d77-4f56-aba9-078f8af89798",
       "name": "Mock: status",
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        240,
-        660
+        480,
+        760
       ],
       "parameters": {
-        "jsCode": "const req = $input.first().json.body || {};\nconst p = $getWorkflowStaticData('global').payments?.[req.authId];\nif (!p) {\n  return [{ json: { statusCode: 404, body: { error: `Unknown authId ${req.authId}` } } }];\n}\n\nconst money = `${(p.amount.value / 100).toFixed(2)} ${p.amount.currency}`;\nlet status = p.status;\nlet detail;\nif (Date.now() < p.availableAt) {\n  status = 'pending';\n  detail = 'Waiting for the issuer to confirm';\n} else {\n  detail = {\n    authorized: `Authorized ${money}, waiting for the post-auth check`,\n    held_for_review: `Authorized ${money}, capture held: ${p.reason}`,\n    captured: `Captured ${money}`,\n    canceled: `Authorization released: ${p.reason}`,\n  }[status] || status;\n}\n\nreturn [{ json: { statusCode: 200, body: { authId: p.authId, status, detail, history: p.history } } }];"
+        "jsCode": "// Input: the payment row from \"Store: find payment (status)\" (empty if unknown).\nconst req = $('Webhook: status').first().json.body || {};\nconst p = $input.first().json;\nif (!p.authId) {\n  return [{ json: { statusCode: 404, body: { error: `Unknown authId ${req.authId}` } } }];\n}\n\nconst money = `${(Number(p.amountValue) / 100).toFixed(2)} ${p.currency}`;\nlet status = p.status;\nlet detail;\nif (Date.now() < Date.parse(p.availableAt)) {\n  status = 'pending';\n  detail = 'Waiting for the issuer to confirm';\n} else {\n  detail = {\n    authorized: `Authorized ${money}, waiting for the post-auth check`,\n    held_for_review: `Authorized ${money}, capture held: ${p.reason}`,\n    captured: `Captured ${money}`,\n    canceled: `Authorization released: ${p.reason}`,\n  }[status] || status;\n}\n\nreturn [{ json: { statusCode: 200, body: { authId: p.authId, processor: p.processor, status, detail } } }];"
       }
     },
     {
@@ -344,8 +642,8 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        480,
-        660
+        720,
+        760
       ],
       "parameters": {
         "respondWith": "json",
@@ -362,7 +660,7 @@
       "typeVersion": 2,
       "position": [
         0,
-        880
+        960
       ],
       "webhookId": "dc06f75e-a69c-4182-aa90-4823f2a56fa4",
       "parameters": {
@@ -386,7 +684,7 @@
       "typeVersion": 2,
       "position": [
         240,
-        880
+        960
       ],
       "parameters": {
         "jsCode": "// Mock pre-auth risk tool: same contract you'd map a real provider onto.\n// Request: { orderRef, amount, currency, country, email }  Response: { score 0-100, reasons[] }\nconst r = $input.first().json.body || {};\nconst [local = '', domain = ''] = String(r.email || '').toLowerCase().split('@');\nconst reasons = [];\nlet score = 10;\n\n// Test triggers, like the magic values real providers offer in their sandboxes.\nif (local === 'block') { score = 92; reasons.push('Test trigger: block@ email'); }\nif (local === 'review') { score = 65; reasons.push('Test trigger: review@ email'); }\n\nif (['mailinator.com', 'guerrillamail.com', '10minutemail.com', 'tempmail.com'].includes(domain)) {\n  score += 30;\n  reasons.push('Disposable email domain');\n}\nconst veryHighValue = { BRL: 500000, default: 100000 }; // BRL 5,000 / 1,000 in other currencies\nif (Number(r.amount) >= (veryHighValue[r.currency] ?? veryHighValue.default)) {\n  score += 20;\n  reasons.push('Very high order value');\n}\nif (!reasons.length) reasons.push('No risk signals');\n\nreturn [{ json: { provider: 'mock-risk', score: Math.min(100, score), reasons } }];"
@@ -399,7 +697,7 @@
       "typeVersion": 1.1,
       "position": [
         480,
-        880
+        960
       ],
       "parameters": {
         "respondWith": "firstIncomingItem",
@@ -408,33 +706,11 @@
     }
   ],
   "connections": {
-    "Webhook: authorize": {
+    "Store authorization?": {
       "main": [
         [
           {
-            "node": "Mock: authorize",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Mock: authorize": {
-      "main": [
-        [
-          {
-            "node": "Respond: authorize",
-            "type": "main",
-            "index": 0
-          }
-        ]
-      ]
-    },
-    "Respond: authorize": {
-      "main": [
-        [
-          {
-            "node": "Send notification?",
+            "node": "Store: save authorization",
             "type": "main",
             "index": 0
           }
@@ -467,6 +743,11 @@
       "main": [
         [
           {
+            "node": "Store authorization?",
+            "type": "main",
+            "index": 0
+          },
+          {
             "node": "Respond: backup authorize",
             "type": "main",
             "index": 0
@@ -475,6 +756,44 @@
       ]
     },
     "Respond: backup authorize": {
+      "main": [
+        [
+          {
+            "node": "Send notification?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: authorize": {
+      "main": [
+        [
+          {
+            "node": "Mock: authorize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock: authorize": {
+      "main": [
+        [
+          {
+            "node": "Store authorization?",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Respond: authorize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond: authorize": {
       "main": [
         [
           {
@@ -511,6 +830,17 @@
       "main": [
         [
           {
+            "node": "Store: find payment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store: find payment": {
+      "main": [
+        [
+          {
             "node": "Mock: capture/cancel/hold",
             "type": "main",
             "index": 0
@@ -522,7 +852,23 @@
       "main": [
         [
           {
+            "node": "Save change?",
+            "type": "main",
+            "index": 0
+          },
+          {
             "node": "Respond: modify",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Save change?": {
+      "main": [
+        [
+          {
+            "node": "Store: update payment",
             "type": "main",
             "index": 0
           }
@@ -541,6 +887,17 @@
       ]
     },
     "Webhook: status": {
+      "main": [
+        [
+          {
+            "node": "Store: find payment (status)",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Store: find payment (status)": {
       "main": [
         [
           {

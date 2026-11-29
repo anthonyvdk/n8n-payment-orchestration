@@ -8,12 +8,12 @@
       "typeVersion": 1,
       "position": [
         -520,
-        -260
+        -400
       ],
       "parameters": {
-        "content": "## Mock logistics\nStand-ins for the warehouse and two delivery providers.\n\n### Warehouse\n`POST /webhook/mock-warehouse/orders`: answers **202 accepted**, waits a few seconds to \"pick and pack\", then books the shipment with the provider for the chosen delivery option and posts the result to the merchant's `callbackUrl`.\n\n### Delivery providers\n- **Standard** `POST /webhook/mock-delivery/standard/shipments`: ParcelPost (mock), 4 business days.\n- **Express** `POST /webhook/mock-delivery/express/shipments`: SwiftExpress (mock), next business day.\n\nEach approves the booking and returns a tracking number and an estimated delivery date. Set `approve: false` in a provider node to test a rejected booking.",
+        "content": "## Mock logistics\nStand-ins for the warehouse and two delivery providers.\n\n### Warehouse\n`POST /webhook/mock-warehouse/orders`: answers **202 accepted** (or **409** for an order reference it already has, like a real idempotent API), waits a few seconds to \"pick and pack\", then books the shipment with the provider for the chosen delivery option and posts the result to the merchant's `callbackUrl`. Orders are kept in the `demo_warehouse_orders` data table.\n\n### Delivery providers\n- **Standard** `POST /webhook/mock-delivery/standard/shipments`: ParcelPost (mock), 4 business days.\n- **Express** `POST /webhook/mock-delivery/express/shipments`: SwiftExpress (mock), next business day.\n\nEach approves the booking and returns a tracking number and an estimated delivery date. Set `approve: false` in a provider node to test a rejected booking.",
         "width": 440,
-        "height": 980,
+        "height": 1120,
         "color": 4
       }
     },
@@ -42,16 +42,138 @@
       }
     },
     {
-      "id": "cf7711f6-0eb6-42fe-a75a-be5aae5fa4a1",
-      "name": "Warehouse: accept order",
-      "type": "n8n-nodes-base.code",
-      "typeVersion": 2,
+      "id": "b139ba9e-e490-4060-a069-37f440a84679",
+      "name": "Warehouse: existing order?",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
       "position": [
         240,
         -60
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock warehouse: accepts the merchant's order, answers 202 straight away, then\n// picks and packs (a short wait) and books the shipment with a delivery provider.\n\n// ===== Warehouse behaviour (edit here) =====\nconst PACK_SECONDS = 5;   // time spent \"picking and packing\" before booking delivery\nconst PROVIDERS = {\n  standard: '/webhook/mock-delivery/standard/shipments',\n  express: '/webhook/mock-delivery/express/shipments',\n};\nconst SHIP_FROM = { name: 'Demo Warehouse', line1: '10 Depot Road', postalCode: '1000 AA', city: 'Dockside', country: 'NL' };\n// ===========================================\n\nconst input = $input.first().json;\nconst o = input.body || {};\nconst missing = ['merchantOrderRef', 'delivery', 'shipTo', 'callbackUrl'].filter((k) => !o[k]);\nif (missing.length || !PROVIDERS[o.delivery]) {\n  return [{\n    json: {\n      statusCode: 422,\n      response: { status: 'rejected', reason: missing.length ? `Missing ${missing.join(', ')}` : `Unknown delivery option ${o.delivery}` },\n      accepted: false,\n    },\n  }];\n}\n\nconst warehouseOrderId = `WH-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;\nconst baseUrl = baseUrlFrom(input);\nreturn [{\n  json: {\n    statusCode: 202,\n    response: { warehouseOrderId, status: 'accepted', message: 'Order received; picking and packing' },\n    accepted: true,\n    packSeconds: PACK_SECONDS,\n    warehouseOrderId,\n    order: o,\n    baseUrl,\n    providerUrl: baseUrl + PROVIDERS[o.delivery],\n    shipmentRequest: {\n      reference: warehouseOrderId,\n      merchantOrderRef: o.merchantOrderRef,\n      service: o.delivery,\n      parcel: { weightKg: 1.2, lengthCm: 30, widthCm: 20, heightCm: 10 },\n      shipFrom: SHIP_FROM,\n      shipTo: o.shipTo,\n    },\n  },\n}];"
+        "resource": "row",
+        "operation": "get",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_warehouse_orders",
+          "cachedResultName": "demo_warehouse_orders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "merchantOrderRef",
+              "condition": "eq",
+              "keyValue": "={{ $json.body.merchantOrderRef }}"
+            }
+          ]
+        },
+        "returnAll": false,
+        "limit": 1
+      },
+      "alwaysOutputData": true
+    },
+    {
+      "id": "cf7711f6-0eb6-42fe-a75a-be5aae5fa4a1",
+      "name": "Warehouse: accept order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock warehouse: accepts the merchant's order, answers 202 straight away, then picks\n// and packs (a short wait) and books the shipment with a delivery provider.\n// Idempotent like a real warehouse API: an order reference it already has gets 409.\n\n// ===== Warehouse behaviour (edit here) =====\nconst PACK_SECONDS = 5;   // time spent \"picking and packing\" before booking delivery\nconst SHIP_FROM = { name: 'Demo Warehouse', line1: '10 Depot Road', postalCode: '1000 AA', city: 'Dockside', country: 'NL' };\n// ===========================================\n\nconst input = $('Webhook: warehouse order').first().json;\nconst o = input.body || {};\nconst existing = $input.first().json; // row from \"Warehouse: existing order?\" (empty if new)\n\nconst missing = ['merchantOrderRef', 'delivery', 'shipTo', 'callbackUrl'].filter((k) => !o[k]);\nif (missing.length || !['standard', 'express'].includes(o.delivery)) {\n  const reason = missing.length ? `Missing ${missing.join(', ')}` : `Unknown delivery option ${o.delivery}`;\n  return [{ json: { statusCode: 422, response: { status: 'rejected', reason }, accepted: false } }];\n}\nif (existing.warehouseOrderId) {\n  return [{\n    json: {\n      statusCode: 409,\n      response: { status: 'duplicate', warehouseOrderId: existing.warehouseOrderId, reason: 'Order reference already received' },\n      accepted: false,\n    },\n  }];\n}\n\nconst warehouseOrderId = `WH-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;\nreturn [{\n  json: {\n    statusCode: 202,\n    response: { warehouseOrderId, status: 'accepted', message: 'Order received; picking and packing' },\n    accepted: true,\n    packSeconds: PACK_SECONDS,\n    warehouseOrderId,\n    order: o,\n    baseUrl: baseUrlFrom(input),\n    shipmentRequest: {\n      reference: warehouseOrderId,\n      merchantOrderRef: o.merchantOrderRef,\n      service: o.delivery,\n      parcel: { weightKg: 1.2, lengthCm: 30, widthCm: 20, heightCm: 10 },\n      shipFrom: SHIP_FROM,\n      shipTo: o.shipTo,\n    },\n  },\n}];"
+      }
+    },
+    {
+      "id": "66e8cc78-7082-4d66-ab90-8a0479fdd517",
+      "name": "New order?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        720,
+        -240
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.accepted ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "500688bc-1dab-4cc1-a529-86744a9e2d50",
+      "name": "Warehouse: record order",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        -240
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "insert",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_warehouse_orders",
+          "cachedResultName": "demo_warehouse_orders"
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "merchantOrderRef": "={{ $json.order.merchantOrderRef }}",
+            "warehouseOrderId": "={{ $json.warehouseOrderId }}",
+            "delivery": "={{ $json.order.delivery }}",
+            "status": "picking"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "merchantOrderRef",
+              "displayName": "merchantOrderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "warehouseOrderId",
+              "displayName": "warehouseOrderId",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "delivery",
+              "displayName": "delivery",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "status",
+              "displayName": "status",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
       }
     },
     {
@@ -60,7 +182,7 @@
       "type": "n8n-nodes-base.respondToWebhook",
       "typeVersion": 1.1,
       "position": [
-        480,
+        720,
         -60
       ],
       "parameters": {
@@ -77,7 +199,7 @@
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3.2,
       "position": [
-        720,
+        960,
         -60
       ],
       "parameters": {
@@ -92,7 +214,7 @@
       "type": "n8n-nodes-base.wait",
       "typeVersion": 1.1,
       "position": [
-        960,
+        1200,
         -60
       ],
       "webhookId": "9148edb0-16bc-4098-aac0-338ca6cde4c3",
@@ -107,7 +229,7 @@
       "type": "n8n-nodes-base.switch",
       "typeVersion": 3.2,
       "position": [
-        1200,
+        1440,
         -60
       ],
       "parameters": {
@@ -122,7 +244,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1440,
+        1680,
         -160
       ],
       "parameters": {
@@ -157,7 +279,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1440,
+        1680,
         40
       ],
       "parameters": {
@@ -192,7 +314,7 @@
       "type": "n8n-nodes-base.code",
       "typeVersion": 2,
       "position": [
-        1680,
+        1920,
         -60
       ],
       "parameters": {
@@ -205,7 +327,7 @@
       "type": "n8n-nodes-base.httpRequest",
       "typeVersion": 4.2,
       "position": [
-        1920,
+        2160,
         -60
       ],
       "parameters": {
@@ -348,6 +470,17 @@
       "main": [
         [
           {
+            "node": "Warehouse: existing order?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Warehouse: existing order?": {
+      "main": [
+        [
+          {
             "node": "Warehouse: accept order",
             "type": "main",
             "index": 0
@@ -359,7 +492,23 @@
       "main": [
         [
           {
+            "node": "New order?",
+            "type": "main",
+            "index": 0
+          },
+          {
             "node": "Respond: accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "New order?": {
+      "main": [
+        [
+          {
+            "node": "Warehouse: record order",
             "type": "main",
             "index": 0
           }

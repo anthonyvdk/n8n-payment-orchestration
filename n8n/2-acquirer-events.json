@@ -11,7 +11,7 @@
         -260
       ],
       "parameters": {
-        "content": "## Acquirer events\nReceives authorization events from **every** processor (Stripe, the BRL acquirer, the backup processor), normalizes them, and decides what to do with the hold:\n\n- **capture**: no risk signals\n- **hold**: stay authorized; a person reviews (pre-auth \"hold\", Radar *elevated*, or acquirer score 50+)\n- **cancel**: release the funds (Radar *highest* or acquirer score 80+)\n\nStripe sends `payment_intent.*` events via the **Stripe Trigger**, which registers the webhook endpoint in your Stripe account when you publish/activate this workflow.\n\nThe mock BRL acquirer and the mock backup processor post notifications to **POST /webhook/acquirer-events/mock** (the `processor` field says which one).\n\n### Setup\nSame two credentials as the Payments API workflow. Rules live in **Post-auth decision**.\n\n### Successful transaction → fulfillment\nA **captured** event (Stripe `payment_intent.succeeded`, or a mock processor's CAPTURE notification) sends the order to the **Order fulfillment** workflow. A payment held for review and captured later by hand in Stripe is covered too.",
+        "content": "## Acquirer events\nReceives authorization events from **every** processor (Stripe, the BRL acquirer, the backup processor), normalizes them, and decides what to do with the hold:\n\n- **capture**: no risk signals\n- **hold**: stay authorized; a person reviews (pre-auth \"hold\", Radar *elevated*, or acquirer score 50+)\n- **cancel**: release the funds (Radar *highest* or acquirer score 80+)\n\nStripe sends `payment_intent.*` events via the **Stripe Trigger**, which registers the webhook endpoint in your Stripe account when you publish/activate this workflow.\n\nThe mock BRL acquirer and the mock backup processor post notifications to **POST /webhook/acquirer-events/mock** (the `processor` field says which one).\n\n### Setup\nSame two credentials as the Payments API workflow. Rules live in **Post-auth decision**.\n\n### Successful transaction → fulfillment\nA **captured** event (Stripe `payment_intent.succeeded`, or a mock processor's CAPTURE notification) marks the order captured in the `demo_orders` data table and starts the **Order fulfillment** sub-workflow. A payment held for review and captured later by hand in Stripe is covered too.\n\n*After importing: open **Order fulfillment (sub-workflow)** and select the Order fulfillment workflow (sub-workflow calls point at a workflow id).*",
         "width": 440,
         "height": 1060,
         "color": 4
@@ -53,7 +53,7 @@
         -60
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Stripe event → common event shape. Ignores PaymentIntents this demo didn't create.\nconst raw = $input.first().json;\n// Also accepts an event wrapped by a plain Webhook node, so events can be replayed for testing.\nconst event = raw.body?.object === 'event' ? raw.body : raw;\nconst pi = event.data?.object || {};\nif (pi.object !== 'payment_intent' || !pi.metadata?.order_ref) return [];\n\nconst TYPES = {\n  'payment_intent.amount_capturable_updated': 'authorized',\n  'payment_intent.succeeded': 'captured',\n  'payment_intent.canceled': 'canceled',\n  'payment_intent.payment_failed': 'failed',\n};\nconst eventType = TYPES[event.type] || event.type;\nconst addr = pi.shipping?.address || {};\n\nreturn [{\n  json: {\n    acquirer: 'stripe',\n    eventId: event.id,\n    eventType,\n    rawType: event.type,\n    paymentId: pi.id,\n    orderRef: pi.metadata.order_ref,\n    amount: eventType === 'captured' ? pi.amount_received : pi.amount_capturable || pi.amount,\n    currency: String(pi.currency || '').toUpperCase(),\n    preAuthRisk: pi.metadata.pre_auth_risk || 'allow',\n    chargeId: typeof pi.latest_charge === 'string' ? pi.latest_charge : pi.latest_charge?.id || null,\n    failure: pi.last_payment_error\n      ? { code: pi.last_payment_error.decline_code || pi.last_payment_error.code, message: pi.last_payment_error.message }\n      : null,\n    // Order details for fulfillment, set by the Payments API when it created the PaymentIntent.\n    order: {\n      email: pi.metadata.shopper_email || null,\n      delivery: pi.metadata.delivery_option || null,\n      shipping: pi.shipping\n        ? { name: pi.shipping.name, line1: addr.line1, city: addr.city, postalCode: addr.postal_code, country: addr.country }\n        : null,\n    },\n    baseUrl: baseUrlFrom(raw),\n  },\n}];"
+        "jsCode": "// Stripe event → common event shape. Ignores PaymentIntents this demo didn't create.\nconst raw = $input.first().json;\n// Also accepts an event wrapped by a plain Webhook node, so events can be replayed for testing.\nconst event = raw.body?.object === 'event' ? raw.body : raw;\nconst pi = event.data?.object || {};\nif (pi.object !== 'payment_intent' || !pi.metadata?.order_ref) return [];\n\nconst TYPES = {\n  'payment_intent.amount_capturable_updated': 'authorized',\n  'payment_intent.succeeded': 'captured',\n  'payment_intent.canceled': 'canceled',\n  'payment_intent.payment_failed': 'failed',\n};\nconst eventType = TYPES[event.type] || event.type;\n\nreturn [{\n  json: {\n    acquirer: 'stripe',\n    eventId: event.id,\n    eventType,\n    rawType: event.type,\n    paymentId: pi.id,\n    orderRef: pi.metadata.order_ref,\n    amount: eventType === 'captured' ? pi.amount_received : pi.amount_capturable || pi.amount,\n    currency: String(pi.currency || '').toUpperCase(),\n    preAuthRisk: pi.metadata.pre_auth_risk || 'allow',\n    chargeId: typeof pi.latest_charge === 'string' ? pi.latest_charge : pi.latest_charge?.id || null,\n    failure: pi.last_payment_error\n      ? { code: pi.last_payment_error.decline_code || pi.last_payment_error.code, message: pi.last_payment_error.message }\n      : null,\n  },\n}];"
       }
     },
     {
@@ -90,7 +90,7 @@
         240
       ],
       "parameters": {
-        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock processor notification (BRL acquirer or backup processor) → common event shape.\nconst input = $input.first().json;\nconst n = input.body || {};\nconst PROCESSORS = ['mock_brl', 'mock_backup'];\n\nconst TYPES = {\n  AUTHORISATION: n.success ? 'authorized' : 'failed',\n  CAPTURE: 'captured',\n  CANCELLATION: 'canceled',\n};\n\nreturn [{\n  json: {\n    acquirer: PROCESSORS.includes(n.processor) ? n.processor : 'mock_brl',\n    eventId: n.eventId,\n    eventType: TYPES[n.eventCode] || n.eventCode,\n    rawType: n.eventCode,\n    paymentId: n.authId,\n    orderRef: n.merchantReference,\n    amount: n.amount?.value,\n    currency: n.amount?.currency,\n    preAuthRisk: n.merchantData?.preAuthRisk || 'allow',\n    acquirerRiskScore: typeof n.acquirerRiskScore === 'number' ? n.acquirerRiskScore : null,\n    failure: n.success ? null : { code: n.responseCode, message: n.message },\n    // Order details for fulfillment, echoed back by the processor from the authorization.\n    order: {\n      email: n.merchantData?.email || null,\n      delivery: n.merchantData?.delivery || null,\n      shipping: n.merchantData?.shipping || null,\n    },\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock processor notification (BRL acquirer or backup processor) → common event shape.\nconst input = $input.first().json;\nconst n = input.body || {};\nconst PROCESSORS = ['mock_brl', 'mock_backup'];\n\nconst TYPES = {\n  AUTHORISATION: n.success ? 'authorized' : 'failed',\n  CAPTURE: 'captured',\n  CANCELLATION: 'canceled',\n};\n\nreturn [{\n  json: {\n    acquirer: PROCESSORS.includes(n.processor) ? n.processor : 'mock_brl',\n    eventId: n.eventId,\n    eventType: TYPES[n.eventCode] || n.eventCode,\n    rawType: n.eventCode,\n    paymentId: n.authId,\n    orderRef: n.merchantReference,\n    amount: n.amount?.value,\n    currency: n.amount?.currency,\n    preAuthRisk: n.merchantData?.preAuthRisk || 'allow',\n    acquirerRiskScore: typeof n.acquirerRiskScore === 'number' ? n.acquirerRiskScore : null,\n    failure: n.success ? null : { code: n.responseCode, message: n.message },\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
       }
     },
     {
@@ -118,7 +118,7 @@
         360
       ],
       "parameters": {
-        "jsCode": "// Non-authorization events (captured, canceled, failed). A \"captured\" event is a\n// successful transaction: the next node hands the order to the fulfillment workflow.\n// This also covers a payment held for review and captured later by hand in Stripe.\nconst e = $input.first().json;\nreturn [{\n  json: {\n    orderRef: e.orderRef,\n    acquirer: e.acquirer,\n    paymentId: e.paymentId,\n    event: e.eventType,\n    rawType: e.rawType,\n    amount: e.amount,\n    currency: e.currency,\n    failure: e.failure,\n    order: e.order,\n    baseUrl: e.baseUrl,\n    loggedAt: new Date().toISOString(),\n  },\n}];"
+        "jsCode": "// Non-authorization events (captured, canceled, failed). A \"captured\" event is a\n// successful transaction: the next nodes mark the order captured and start fulfillment.\n// This also covers a payment held for review and captured later by hand in Stripe.\nconst e = $input.first().json;\nreturn [{\n  json: {\n    orderRef: e.orderRef,\n    acquirer: e.acquirer,\n    paymentId: e.paymentId,\n    event: e.eventType,\n    rawType: e.rawType,\n    amount: e.amount,\n    currency: e.currency,\n    failure: e.failure,\n    loggedAt: new Date().toISOString(),\n  },\n}];"
       },
       "notes": "captured / canceled / failed",
       "notesInFlow": true
@@ -139,40 +139,122 @@
       }
     },
     {
-      "id": "bc5ef0ba-2b9e-4d6a-af25-a498f96cdbed",
-      "name": "Fulfillment: order paid",
-      "type": "n8n-nodes-base.httpRequest",
-      "typeVersion": 4.2,
+      "id": "dedf5e6e-b33c-4d82-aa47-3d2e7fdceb28",
+      "name": "Orders: mark captured",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
       "position": [
         1280,
         360
       ],
       "parameters": {
-        "method": "POST",
-        "url": "={{ $json.baseUrl }}/webhook/fulfillment/order-paid",
-        "authentication": "genericCredentialType",
-        "genericAuthType": "httpHeaderAuth",
-        "sendBody": true,
-        "contentType": "json",
-        "specifyBody": "json",
-        "jsonBody": "={{ JSON.stringify({ orderRef: $json.orderRef, acquirer: $json.acquirer, paymentId: $json.paymentId, amount: $json.amount, currency: $json.currency, order: $json.order }) }}",
-        "options": {
-          "response": {
-            "response": {
-              "fullResponse": true,
-              "neverError": true
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_orders",
+          "cachedResultName": "demo_orders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $json.orderRef }}"
             }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "paymentStatus": "captured",
+            "capturedAt": "={{ $now.toISO() }}"
           },
-          "timeout": 30000
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "paymentStatus",
+              "displayName": "paymentStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "capturedAt",
+              "displayName": "capturedAt",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "date",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
+    },
+    {
+      "id": "58b9be3b-f0da-457a-a78d-a11c7ae6e41e",
+      "name": "Order fulfillment (sub-workflow)",
+      "type": "n8n-nodes-base.executeWorkflow",
+      "typeVersion": 1.2,
+      "position": [
+        1520,
+        360
+      ],
+      "parameters": {
+        "source": "database",
+        "workflowId": {
+          "__rl": true,
+          "mode": "list",
+          "value": "",
+          "cachedResultName": "Order fulfillment (emails + warehouse)"
+        },
+        "workflowInputs": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "orderRef": "={{ $json.orderRef }}",
+            "source": "payment_captured"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "orderRef",
+              "displayName": "orderRef",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            },
+            {
+              "id": "source",
+              "displayName": "source",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "canBeUsedToMatch": true,
+              "type": "string",
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": true
+        },
+        "mode": "each",
+        "options": {
+          "waitForSubWorkflow": false
         }
       },
-      "credentials": {
-        "httpHeaderAuth": {
-          "id": "orchestratorKeyCred",
-          "name": "Orchestrator API key"
-        }
-      },
-      "notes": "Successful transaction → Order fulfillment workflow",
+      "notes": "Doesn't wait: fulfillment runs on its own",
       "notesInFlow": true
     },
     {
@@ -480,6 +562,68 @@
       },
       "notes": "Continue processing: update order, notify reviewer, ...",
       "notesInFlow": true
+    },
+    {
+      "id": "45a8f1e4-5634-4296-a348-65eb93bba059",
+      "name": "Orders: record decision",
+      "type": "n8n-nodes-base.dataTable",
+      "typeVersion": 1.1,
+      "position": [
+        2780,
+        40
+      ],
+      "parameters": {
+        "resource": "row",
+        "operation": "update",
+        "dataTableId": {
+          "__rl": true,
+          "mode": "name",
+          "value": "demo_orders",
+          "cachedResultName": "demo_orders"
+        },
+        "matchType": "allConditions",
+        "filters": {
+          "conditions": [
+            {
+              "keyName": "orderRef",
+              "condition": "eq",
+              "keyValue": "={{ $json.orderRef }}"
+            }
+          ]
+        },
+        "columns": {
+          "mappingMode": "defineBelow",
+          "value": {
+            "paymentStatus": "={{ ({ capture: 'capturing', hold: 'held', cancel: 'canceled' })[$json.decision] }}",
+            "note": "={{ $json.reason }}"
+          },
+          "matchingColumns": [],
+          "schema": [
+            {
+              "id": "paymentStatus",
+              "displayName": "paymentStatus",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            },
+            {
+              "id": "note",
+              "displayName": "note",
+              "required": false,
+              "defaultMatch": false,
+              "display": true,
+              "type": "string",
+              "readOnly": false,
+              "removed": false
+            }
+          ],
+          "attemptToConvertTypes": false,
+          "convertFieldsToString": false
+        }
+      }
     }
   ],
   "connections": {
@@ -560,7 +704,18 @@
       "main": [
         [
           {
-            "node": "Fulfillment: order paid",
+            "node": "Orders: mark captured",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Orders: mark captured": {
+      "main": [
+        [
+          {
+            "node": "Order fulfillment (sub-workflow)",
             "type": "main",
             "index": 0
           }
@@ -688,6 +843,17 @@
         [
           {
             "node": "Log: post-auth outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: post-auth outcome": {
+      "main": [
+        [
+          {
+            "node": "Orders: record decision",
             "type": "main",
             "index": 0
           }
