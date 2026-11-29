@@ -1,0 +1,709 @@
+{
+  "name": "Acquirer events (post-auth → capture)",
+  "nodes": [
+    {
+      "id": "f0c6360a-6f33-4bae-a840-6f27184a52b8",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -520,
+        -260
+      ],
+      "parameters": {
+        "content": "## Acquirer events\nReceives authorization events from **every** processor (Stripe, the BRL acquirer, the backup processor), normalizes them, and decides what to do with the hold:\n\n- **capture**: no risk signals\n- **hold**: stay authorized; a person reviews (pre-auth \"hold\", Radar *elevated*, or acquirer score 50+)\n- **cancel**: release the funds (Radar *highest* or acquirer score 80+)\n\nStripe sends `payment_intent.*` events via the **Stripe Trigger**, which registers the webhook endpoint in your Stripe account when you publish/activate this workflow.\n\nThe mock BRL acquirer and the mock backup processor post notifications to **POST /webhook/acquirer-events/mock** (the `processor` field says which one).\n\n### Setup\nSame two credentials as the Payments API workflow. Rules live in **Post-auth decision**.\n\n### Successful transaction → fulfillment\nA **captured** event (Stripe `payment_intent.succeeded`, or a mock processor's CAPTURE notification) sends the order to the **Order fulfillment** workflow. A payment held for review and captured later by hand in Stripe is covered too.",
+        "width": 440,
+        "height": 1060,
+        "color": 4
+      }
+    },
+    {
+      "id": "80497f95-45ae-4a87-a69a-3c9dbe9048db",
+      "name": "Stripe Trigger",
+      "type": "n8n-nodes-base.stripeTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        -60
+      ],
+      "webhookId": "1d7a50c9-d4e1-45a7-a5e1-289938705efa",
+      "parameters": {
+        "events": [
+          "payment_intent.amount_capturable_updated",
+          "payment_intent.succeeded",
+          "payment_intent.canceled",
+          "payment_intent.payment_failed"
+        ],
+        "apiVersion": "2026-03-25.dahlia"
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      }
+    },
+    {
+      "id": "76fc9e2f-3d2d-414b-a5bf-f2b2341508bb",
+      "name": "Stripe: normalize event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Stripe event → common event shape. Ignores PaymentIntents this demo didn't create.\nconst raw = $input.first().json;\n// Also accepts an event wrapped by a plain Webhook node, so events can be replayed for testing.\nconst event = raw.body?.object === 'event' ? raw.body : raw;\nconst pi = event.data?.object || {};\nif (pi.object !== 'payment_intent' || !pi.metadata?.order_ref) return [];\n\nconst TYPES = {\n  'payment_intent.amount_capturable_updated': 'authorized',\n  'payment_intent.succeeded': 'captured',\n  'payment_intent.canceled': 'canceled',\n  'payment_intent.payment_failed': 'failed',\n};\nconst eventType = TYPES[event.type] || event.type;\nconst addr = pi.shipping?.address || {};\n\nreturn [{\n  json: {\n    acquirer: 'stripe',\n    eventId: event.id,\n    eventType,\n    rawType: event.type,\n    paymentId: pi.id,\n    orderRef: pi.metadata.order_ref,\n    amount: eventType === 'captured' ? pi.amount_received : pi.amount_capturable || pi.amount,\n    currency: String(pi.currency || '').toUpperCase(),\n    preAuthRisk: pi.metadata.pre_auth_risk || 'allow',\n    chargeId: typeof pi.latest_charge === 'string' ? pi.latest_charge : pi.latest_charge?.id || null,\n    failure: pi.last_payment_error\n      ? { code: pi.last_payment_error.decline_code || pi.last_payment_error.code, message: pi.last_payment_error.message }\n      : null,\n    // Order details for fulfillment, set by the Payments API when it created the PaymentIntent.\n    order: {\n      email: pi.metadata.shopper_email || null,\n      delivery: pi.metadata.delivery_option || null,\n      shipping: pi.shipping\n        ? { name: pi.shipping.name, line1: addr.line1, city: addr.city, postalCode: addr.postal_code, country: addr.country }\n        : null,\n    },\n    baseUrl: baseUrlFrom(raw),\n  },\n}];"
+      }
+    },
+    {
+      "id": "7da27170-5857-4e89-a949-be2a8be2bab9",
+      "name": "Webhook: mock acquirer events",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        240
+      ],
+      "webhookId": "866783ac-6179-4ac2-a2dc-e992d3d054b7",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "acquirer-events/mock",
+        "authentication": "headerAuth",
+        "responseMode": "onReceived",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "27928593-cf03-4c34-ade2-54cc4df256a6",
+      "name": "Mock: normalize event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        240
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock processor notification (BRL acquirer or backup processor) → common event shape.\nconst input = $input.first().json;\nconst n = input.body || {};\nconst PROCESSORS = ['mock_brl', 'mock_backup'];\n\nconst TYPES = {\n  AUTHORISATION: n.success ? 'authorized' : 'failed',\n  CAPTURE: 'captured',\n  CANCELLATION: 'canceled',\n};\n\nreturn [{\n  json: {\n    acquirer: PROCESSORS.includes(n.processor) ? n.processor : 'mock_brl',\n    eventId: n.eventId,\n    eventType: TYPES[n.eventCode] || n.eventCode,\n    rawType: n.eventCode,\n    paymentId: n.authId,\n    orderRef: n.merchantReference,\n    amount: n.amount?.value,\n    currency: n.amount?.currency,\n    preAuthRisk: n.merchantData?.preAuthRisk || 'allow',\n    acquirerRiskScore: typeof n.acquirerRiskScore === 'number' ? n.acquirerRiskScore : null,\n    failure: n.success ? null : { code: n.responseCode, message: n.message },\n    // Order details for fulfillment, echoed back by the processor from the authorization.\n    order: {\n      email: n.merchantData?.email || null,\n      delivery: n.merchantData?.delivery || null,\n      shipping: n.merchantData?.shipping || null,\n    },\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+      }
+    },
+    {
+      "id": "b075299c-144a-45ca-a9a6-a1b1a590445e",
+      "name": "Authorized?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        500,
+        90
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.eventType === 'authorized' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "716d1f44-05b7-4781-a538-d15e7892f4e6",
+      "name": "Log: other event",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        760,
+        360
+      ],
+      "parameters": {
+        "jsCode": "// Non-authorization events (captured, canceled, failed). A \"captured\" event is a\n// successful transaction: the next node hands the order to the fulfillment workflow.\n// This also covers a payment held for review and captured later by hand in Stripe.\nconst e = $input.first().json;\nreturn [{\n  json: {\n    orderRef: e.orderRef,\n    acquirer: e.acquirer,\n    paymentId: e.paymentId,\n    event: e.eventType,\n    rawType: e.rawType,\n    amount: e.amount,\n    currency: e.currency,\n    failure: e.failure,\n    order: e.order,\n    baseUrl: e.baseUrl,\n    loggedAt: new Date().toISOString(),\n  },\n}];"
+      },
+      "notes": "captured / canceled / failed",
+      "notesInFlow": true
+    },
+    {
+      "id": "5444a6fa-b90c-4ddc-a86e-3bb6c6fa5ee3",
+      "name": "Captured?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1020,
+        360
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.event === 'captured' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "bc5ef0ba-2b9e-4d6a-af25-a498f96cdbed",
+      "name": "Fulfillment: order paid",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1280,
+        360
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/fulfillment/order-paid",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ orderRef: $json.orderRef, acquirer: $json.acquirer, paymentId: $json.paymentId, amount: $json.amount, currency: $json.currency, order: $json.order }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      },
+      "notes": "Successful transaction → Order fulfillment workflow",
+      "notesInFlow": true
+    },
+    {
+      "id": "801c11e6-a6a3-482c-a51d-e2450350ac1a",
+      "name": "Risk data source",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        760,
+        40
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.acquirer === 'stripe' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "647317e9-04fe-47e4-aaf9-82795f2779cf",
+      "name": "Stripe: get charge (Radar)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1020,
+        -60
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.stripe.com/v1/charges/{{ $json.chargeId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            }
+          ]
+        },
+        "sendBody": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      }
+    },
+    {
+      "id": "1af4f225-5072-4a29-ae68-9462c8b60e3b",
+      "name": "Post-auth decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        40
+      ],
+      "parameters": {
+        "jsCode": "// Runs between authorization and capture: the point of separating the two.\n// Decision: capture | hold (stay authorized, a person reviews) | cancel (release the funds).\n\n// ===== Post-auth rules (edit here) =====\nconst RULES = {\n  stripeCancelRiskLevels: ['highest'], // Stripe Radar outcome.risk_level\n  stripeHoldRiskLevels: ['elevated'],\n  mockCancelAtScore: 80,               // mock acquirer risk score, 0-100\n  mockHoldAtScore: 50,\n};\n// =======================================\n\nconst input = $input.first().json;\n// Stripe branch arrives as the HTTP response of \"Stripe: get charge (Radar)\".\nconst fromStripe = 'statusCode' in input;\nconst event = fromStripe ? $('Stripe: normalize event').first().json : input;\n\nconst findings = []; // { decision, reason }\nlet riskSignal;\n\nif (event.preAuthRisk === 'hold') {\n  findings.push({ decision: 'hold', reason: 'Pre-auth risk check asked for manual review' });\n}\n\nif (fromStripe) {\n  const outcome = input.body?.outcome || {};\n  riskSignal = {\n    source: 'stripe_radar',\n    riskLevel: outcome.risk_level ?? null,\n    riskScore: outcome.risk_score ?? null, // only with Radar for Fraud Teams\n    outcomeType: outcome.type ?? null,\n  };\n  if (input.statusCode !== 200) {\n    findings.push({ decision: 'hold', reason: `Could not read the Radar outcome (HTTP ${input.statusCode})` });\n  } else if (RULES.stripeCancelRiskLevels.includes(outcome.risk_level)) {\n    findings.push({ decision: 'cancel', reason: `Radar risk level \"${outcome.risk_level}\"` });\n  } else if (RULES.stripeHoldRiskLevels.includes(outcome.risk_level)) {\n    findings.push({ decision: 'hold', reason: `Radar risk level \"${outcome.risk_level}\"` });\n  }\n} else {\n  const score = event.acquirerRiskScore;\n  riskSignal = { source: 'mock_acquirer', score };\n  if (score >= RULES.mockCancelAtScore) {\n    findings.push({ decision: 'cancel', reason: `Acquirer risk score ${score}` });\n  } else if (score >= RULES.mockHoldAtScore) {\n    findings.push({ decision: 'hold', reason: `Acquirer risk score ${score}` });\n  }\n}\n\nconst pick = (d) => findings.filter((f) => f.decision === d);\nconst winner = pick('cancel').length ? 'cancel' : pick('hold').length ? 'hold' : 'capture';\nconst reason = winner === 'capture'\n  ? 'No risk signals'\n  : pick(winner).map((f) => f.reason).join('; ');\n\nreturn [{ json: { ...event, decision: winner, reason, riskSignal } }];"
+      },
+      "notes": "capture | hold | cancel",
+      "notesInFlow": true
+    },
+    {
+      "id": "e4ba4a31-3903-45fc-a82c-de45b1ececb0",
+      "name": "Which acquirer?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1520,
+        40
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.acquirer === 'stripe' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "116985d2-6206-4380-acde-53ab094fe485",
+      "name": "Stripe: record decision",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1780,
+        -60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.stripe.com/v1/payment_intents/{{ $json.paymentId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "metadata[post_auth_decision]",
+              "value": "={{ $json.decision }}"
+            },
+            {
+              "name": "metadata[post_auth_reason]",
+              "value": "={{ $json.reason }}"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      },
+      "notes": "Decision + reason in metadata",
+      "notesInFlow": true
+    },
+    {
+      "id": "8bb43c98-bde6-4966-a51e-506bb7f911bc",
+      "name": "Stripe action",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        2020,
+        -60
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 3,
+        "output": "={{ ({ capture: 0, cancel: 1, hold: 2 })[$('Post-auth decision').first().json.decision] }}"
+      }
+    },
+    {
+      "id": "9eba451e-b472-4d76-a065-65424f5abd61",
+      "name": "Stripe: capture",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        -200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.stripe.com/v1/payment_intents/{{ $('Post-auth decision').first().json.paymentId }}/capture",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "=capture-{{ $('Post-auth decision').first().json.paymentId }}"
+            }
+          ]
+        },
+        "sendBody": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      }
+    },
+    {
+      "id": "7c6e3f4f-dc82-422a-abb3-504923944c58",
+      "name": "Stripe: cancel",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        2280,
+        -40
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.stripe.com/v1/payment_intents/{{ $('Post-auth decision').first().json.paymentId }}/cancel",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "cancellation_reason",
+              "value": "fraudulent"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      }
+    },
+    {
+      "id": "3af680ba-759f-4264-a8fb-f3f0d4a9c8aa",
+      "name": "Mock BRL acquirer: capture/cancel/hold",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1780,
+        160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-acquirer/modify",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ authId: $json.paymentId, action: $json.decision, reason: $json.reason }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "419fe207-ee53-4fd5-a2eb-0413ad940511",
+      "name": "Log: post-auth outcome",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        2540,
+        40
+      ],
+      "parameters": {
+        "jsCode": "// End of the post-auth path. This is where you would continue processing:\n// update the order system, email the shopper, alert a reviewer on \"hold\", etc.\nconst d = $('Post-auth decision').first().json;\nconst res = $input.first().json;\nconst acquirerCall = d.decision === 'hold' && d.acquirer === 'stripe'\n  ? 'decision recorded in PaymentIntent metadata, no capture'\n  : `HTTP ${res.statusCode}`;\nconst ok = res.statusCode === undefined || (res.statusCode >= 200 && res.statusCode < 300);\n\nreturn [{\n  json: {\n    orderRef: d.orderRef,\n    acquirer: d.acquirer,\n    paymentId: d.paymentId,\n    decision: d.decision,\n    reason: d.reason,\n    riskSignal: d.riskSignal,\n    acquirerCall,\n    ok,\n    error: ok ? null : res.body?.error || res.body,\n    loggedAt: new Date().toISOString(),\n  },\n}];"
+      },
+      "notes": "Continue processing: update order, notify reviewer, ...",
+      "notesInFlow": true
+    }
+  ],
+  "connections": {
+    "Stripe Trigger": {
+      "main": [
+        [
+          {
+            "node": "Stripe: normalize event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: normalize event": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: mock acquirer events": {
+      "main": [
+        [
+          {
+            "node": "Mock: normalize event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock: normalize event": {
+      "main": [
+        [
+          {
+            "node": "Authorized?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Authorized?": {
+      "main": [
+        [
+          {
+            "node": "Risk data source",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log: other event",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Log: other event": {
+      "main": [
+        [
+          {
+            "node": "Captured?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Captured?": {
+      "main": [
+        [
+          {
+            "node": "Fulfillment: order paid",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk data source": {
+      "main": [
+        [
+          {
+            "node": "Stripe: get charge (Radar)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Post-auth decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: get charge (Radar)": {
+      "main": [
+        [
+          {
+            "node": "Post-auth decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Post-auth decision": {
+      "main": [
+        [
+          {
+            "node": "Which acquirer?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Which acquirer?": {
+      "main": [
+        [
+          {
+            "node": "Stripe: record decision",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mock BRL acquirer: capture/cancel/hold",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: record decision": {
+      "main": [
+        [
+          {
+            "node": "Stripe action",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe action": {
+      "main": [
+        [
+          {
+            "node": "Stripe: capture",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stripe: cancel",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Log: post-auth outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: capture": {
+      "main": [
+        [
+          {
+            "node": "Log: post-auth outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: cancel": {
+      "main": [
+        [
+          {
+            "node": "Log: post-auth outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock BRL acquirer: capture/cancel/hold": {
+      "main": [
+        [
+          {
+            "node": "Log: post-auth outcome",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

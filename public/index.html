@@ -1,0 +1,127 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Payment orchestration demo</title>
+    <link rel="stylesheet" href="styles.css" />
+    <!-- Must be loaded from js.stripe.com, never bundled or self-hosted (PCI) -->
+    <script src="https://js.stripe.com/dahlia/stripe.js"></script>
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <header>
+      <h1>Payment orchestration demo</h1>
+      <p class="subtle">Shop → n8n → Stripe or a mock BRL acquirer. Auth and capture are separate steps.</p>
+    </header>
+
+    <!-- Step 1: order -->
+    <section class="card" id="order-card">
+      <h2><span class="step">1</span> Order</h2>
+      <form id="order-form" novalidate>
+        <div class="row">
+          <label>Amount
+            <input name="amount" inputmode="decimal" value="19.99" required />
+          </label>
+          <label>Currency
+            <select name="currency" id="currency"></select>
+          </label>
+        </div>
+        <div class="row">
+          <label>Country
+            <select name="country" id="country"></select>
+          </label>
+          <label>Name
+            <input name="name" value="Test Shopper" autocomplete="name" />
+          </label>
+        </div>
+        <label>Email <span class="subtle small">(use your own to receive the order emails)</span>
+          <input name="email" type="email" value="shopper@example.com" autocomplete="email" required />
+        </label>
+        <fieldset class="delivery">
+          <legend>Delivery</legend>
+          <label class="option">
+            <input type="radio" name="delivery" value="standard" checked />
+            <span><b>Standard</b> <span class="subtle small">3–5 business days</span></span>
+          </label>
+          <label class="option">
+            <input type="radio" name="delivery" value="express" />
+            <span><b>Express</b> <span class="subtle small">next business day</span></span>
+          </label>
+        </fieldset>
+        <label>Street address
+          <input name="line1" value="1 Test Street" autocomplete="address-line1" required />
+        </label>
+        <div class="row">
+          <label>Postal code
+            <input name="postalCode" value="12345" autocomplete="postal-code" required />
+          </label>
+          <label>City
+            <input name="city" value="Testville" autocomplete="address-level2" required />
+          </label>
+        </div>
+        <details class="hints">
+          <summary>Test triggers</summary>
+          <ul>
+            <li><b>BRL</b> routes to the mock BRL acquirer; other currencies route to Stripe.</li>
+            <li>Amounts of <b>100.00+</b> (BRL <b>500.00+</b>) go through the pre-auth risk tool.</li>
+            <li>With the risk tool: email <code>review@…</code> → authorize but hold capture;
+              <code>block@…</code> → blocked before authorization.</li>
+          </ul>
+        </details>
+        <button type="submit" id="order-button">Continue</button>
+        <p class="error" id="order-error" role="alert"></p>
+      </form>
+    </section>
+
+    <!-- Step 2: routing + payment -->
+    <section class="card hidden" id="pay-card">
+      <h2><span class="step">2</span> Routing &amp; payment</h2>
+      <dl class="facts" id="route-facts"></dl>
+
+      <div id="blocked-panel" class="notice danger hidden"></div>
+
+      <form id="pay-form">
+        <div id="stripe-panel" class="hidden">
+          <div class="segmented" role="tablist">
+            <button type="button" role="tab" data-mode="scenario" aria-selected="true">Test scenario</button>
+            <button type="button" role="tab" data-mode="card" aria-selected="false">Card details</button>
+          </div>
+          <div id="stripe-scenario">
+            <label>Stripe test payment method
+              <select id="stripe-scenario-select"></select>
+            </label>
+          </div>
+          <div id="stripe-card" class="hidden">
+            <div id="payment-element"></div>
+            <p class="subtle small">Test cards: 4242 4242 4242 4242 (OK), 4000 0000 0000 9995 (insufficient funds),
+              4000 0027 6000 3184 (3D Secure), 4000 0000 0000 0119 (processing error → fails over to the
+              backup processor). Any future date and CVC.</p>
+          </div>
+        </div>
+
+        <div id="mock-panel" class="hidden">
+          <p class="subtle small">The mock acquirer simulates a local BRL acquirer that answers with ISO 8583
+            response codes. No card form; pick the outcome to simulate.</p>
+          <label>Mock acquirer scenario
+            <select id="mock-scenario-select"></select>
+          </label>
+        </div>
+
+        <button type="submit" id="pay-button">Pay</button>
+        <p class="error" id="pay-error" role="alert"></p>
+      </form>
+    </section>
+
+    <!-- Step 3: result -->
+    <section class="card hidden" id="result-card">
+      <h2><span class="step">3</span> Result</h2>
+      <div id="result-headline" class="notice"></div>
+      <h3>Authorization attempts</h3>
+      <ol id="attempts" class="attempts"></ol>
+      <h3>Payment status</h3>
+      <p id="status-line" class="status-line">–</p>
+      <button type="button" id="restart-button" class="secondary">Start a new order</button>
+    </section>
+  </body>
+</html>

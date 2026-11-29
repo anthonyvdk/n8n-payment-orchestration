@@ -1,0 +1,509 @@
+{
+  "name": "Mock logistics (warehouse + delivery providers)",
+  "nodes": [
+    {
+      "id": "3ec38eec-0eda-4ee0-a9e6-344c25a532a5",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -520,
+        -260
+      ],
+      "parameters": {
+        "content": "## Mock logistics\nStand-ins for the warehouse and two delivery providers.\n\n### Warehouse\n`POST /webhook/mock-warehouse/orders`: answers **202 accepted**, waits a few seconds to \"pick and pack\", then books the shipment with the provider for the chosen delivery option and posts the result to the merchant's `callbackUrl`.\n\n### Delivery providers\n- **Standard** `POST /webhook/mock-delivery/standard/shipments`: ParcelPost (mock), 4 business days.\n- **Express** `POST /webhook/mock-delivery/express/shipments`: SwiftExpress (mock), next business day.\n\nEach approves the booking and returns a tracking number and an estimated delivery date. Set `approve: false` in a provider node to test a rejected booking.",
+        "width": 440,
+        "height": 980,
+        "color": 4
+      }
+    },
+    {
+      "id": "d4796321-e425-4563-a3f1-d4c257fd2b4d",
+      "name": "Webhook: warehouse order",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -60
+      ],
+      "webhookId": "f7a72fff-3fa0-4ce8-a745-b413f5e7d0c5",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mock-warehouse/orders",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "cf7711f6-0eb6-42fe-a75a-be5aae5fa4a1",
+      "name": "Warehouse: accept order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// Mock warehouse: accepts the merchant's order, answers 202 straight away, then\n// picks and packs (a short wait) and books the shipment with a delivery provider.\n\n// ===== Warehouse behaviour (edit here) =====\nconst PACK_SECONDS = 5;   // time spent \"picking and packing\" before booking delivery\nconst PROVIDERS = {\n  standard: '/webhook/mock-delivery/standard/shipments',\n  express: '/webhook/mock-delivery/express/shipments',\n};\nconst SHIP_FROM = { name: 'Demo Warehouse', line1: '10 Depot Road', postalCode: '1000 AA', city: 'Dockside', country: 'NL' };\n// ===========================================\n\nconst input = $input.first().json;\nconst o = input.body || {};\nconst missing = ['merchantOrderRef', 'delivery', 'shipTo', 'callbackUrl'].filter((k) => !o[k]);\nif (missing.length || !PROVIDERS[o.delivery]) {\n  return [{\n    json: {\n      statusCode: 422,\n      response: { status: 'rejected', reason: missing.length ? `Missing ${missing.join(', ')}` : `Unknown delivery option ${o.delivery}` },\n      accepted: false,\n    },\n  }];\n}\n\nconst warehouseOrderId = `WH-${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 5).toUpperCase()}`;\nconst baseUrl = baseUrlFrom(input);\nreturn [{\n  json: {\n    statusCode: 202,\n    response: { warehouseOrderId, status: 'accepted', message: 'Order received; picking and packing' },\n    accepted: true,\n    packSeconds: PACK_SECONDS,\n    warehouseOrderId,\n    order: o,\n    baseUrl,\n    providerUrl: baseUrl + PROVIDERS[o.delivery],\n    shipmentRequest: {\n      reference: warehouseOrderId,\n      merchantOrderRef: o.merchantOrderRef,\n      service: o.delivery,\n      parcel: { weightKg: 1.2, lengthCm: 30, widthCm: 20, heightCm: 10 },\n      shipFrom: SHIP_FROM,\n      shipTo: o.shipTo,\n    },\n  },\n}];"
+      }
+    },
+    {
+      "id": "38f202d8-672a-4673-aeb8-a36726a80bf5",
+      "name": "Respond: accepted",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        -60
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.response) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      }
+    },
+    {
+      "id": "5c5055ae-6424-45bd-a1e7-423131bf9684",
+      "name": "Accepted?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        720,
+        -60
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.accepted ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "db571626-ddb2-4bc9-afa8-6acb5e370712",
+      "name": "Wait: pick & pack",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        960,
+        -60
+      ],
+      "webhookId": "9148edb0-16bc-4098-aac0-338ca6cde4c3",
+      "parameters": {
+        "amount": "={{ $json.packSeconds }}",
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "793a97a7-6584-4677-aad3-bd322b9575bd",
+      "name": "Which delivery provider?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1200,
+        -60
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.order.delivery === 'express' ? 1 : 0 }}"
+      }
+    },
+    {
+      "id": "c5461e9e-6ee3-46ee-ab44-e400ecddd60d",
+      "name": "Standard delivery API: book shipment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        -160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-delivery/standard/shipments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.shipmentRequest) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "9eba46ea-1af6-47e6-abe8-e20f92177ba3",
+      "name": "Express delivery API: book shipment",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1440,
+        40
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-delivery/express/shipments",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.shipmentRequest) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "00dcb014-1d5a-4b75-a820-366871b6a6e5",
+      "name": "Warehouse: shipment booked",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1680,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// The delivery provider answered. Tell the merchant (its callbackUrl) what happened.\nconst w = $('Warehouse: accept order').first().json;\nconst res = $input.first().json; // full HTTP response from the provider\nconst s = res.body || {};\nconst booked = res.statusCode >= 200 && res.statusCode < 300 && s.status === 'approved';\n\nreturn [{\n  json: {\n    callbackUrl: w.order.callbackUrl,\n    update: {\n      event: booked ? 'delivery_booked' : 'delivery_failed',\n      merchantOrderRef: w.order.merchantOrderRef,\n      warehouseOrderId: w.warehouseOrderId,\n      delivery: w.order.delivery,\n      contact: w.order.contact,\n      ...(booked\n        ? {\n            carrier: s.carrier,\n            service: s.service,\n            shipmentId: s.shipmentId,\n            trackingNumber: s.trackingNumber,\n            trackingUrl: s.trackingUrl,\n            estimatedDelivery: s.estimatedDelivery,\n          }\n        : { reason: s.reason || `Provider returned HTTP ${res.statusCode}` }),\n    },\n  },\n}];"
+      }
+    },
+    {
+      "id": "829a1874-f8e3-4de0-a094-d98bf52a784b",
+      "name": "Notify merchant: shipment update",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1920,
+        -60
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.callbackUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json.update) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "0241a2d6-6639-4841-aa1d-d6cba145c68b",
+      "name": "Webhook: standard shipments",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        300
+      ],
+      "webhookId": "c1fbf295-3cb3-4aad-ad9a-51afe52bd65e",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mock-delivery/standard/shipments",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "96a157c8-b68b-41ed-ac2e-cda28d48c2d6",
+      "name": "Standard provider: approve",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        300
+      ],
+      "parameters": {
+        "jsCode": "// Shared mock delivery-provider logic: validate the shipment request, approve it,\n// issue a tracking number and an estimated delivery date.\nfunction addBusinessDays(date, days) {\n  const d = new Date(date);\n  while (days > 0) {\n    d.setUTCDate(d.getUTCDate() + 1);\n    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) days -= 1;\n  }\n  return d;\n}\nfunction bookShipment(PROVIDER) {\n  const req = $input.first().json.body || {};\n  const to = req.shipTo || {};\n  if (!PROVIDER.approve) {\n    return [{ json: { statusCode: 409, body: { status: 'rejected', reason: 'No capacity (simulated)' } } }];\n  }\n  if (!to.line1 || !to.postalCode || !to.city || !to.country) {\n    return [{ json: { statusCode: 422, body: { status: 'rejected', reason: 'Incomplete delivery address' } } }];\n  }\n  const trackingNumber = `${PROVIDER.prefix}${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;\n  return [{\n    json: {\n      statusCode: 201,\n      body: {\n        shipmentId: `shp_${trackingNumber.toLowerCase()}`,\n        status: 'approved',\n        carrier: PROVIDER.carrier,\n        service: PROVIDER.service,\n        trackingNumber,\n        trackingUrl: `https://tracking.example.com/${PROVIDER.prefix.toLowerCase()}/${trackingNumber}`,\n        estimatedDelivery: addBusinessDays(new Date(), PROVIDER.businessDays).toISOString().slice(0, 10),\n        reference: req.reference,\n      },\n    },\n  }];\n}\n\n// Mock STANDARD delivery provider.\n// ===== Provider behaviour (edit here) =====\nconst PROVIDER = {\n  carrier: 'ParcelPost (mock)',\n  service: 'Standard',\n  prefix: 'PPS',\n  businessDays: 4,\n  approve: true, // set false to simulate a rejected booking\n};\n// ==========================================\nreturn bookShipment(PROVIDER);"
+      }
+    },
+    {
+      "id": "1ff8d39a-7c1b-42f7-a1f7-4d9ba1d17246",
+      "name": "Respond: standard",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        300
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      }
+    },
+    {
+      "id": "78cfd504-d1ad-4ca0-a669-e9c3959202a1",
+      "name": "Webhook: express shipments",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        520
+      ],
+      "webhookId": "6de7fa5e-c509-49be-a7b2-9d43dbdd7dd8",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "mock-delivery/express/shipments",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "25856897-a46d-4570-ae1e-68e4294eb7f5",
+      "name": "Express provider: approve",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        520
+      ],
+      "parameters": {
+        "jsCode": "// Shared mock delivery-provider logic: validate the shipment request, approve it,\n// issue a tracking number and an estimated delivery date.\nfunction addBusinessDays(date, days) {\n  const d = new Date(date);\n  while (days > 0) {\n    d.setUTCDate(d.getUTCDate() + 1);\n    if (d.getUTCDay() !== 0 && d.getUTCDay() !== 6) days -= 1;\n  }\n  return d;\n}\nfunction bookShipment(PROVIDER) {\n  const req = $input.first().json.body || {};\n  const to = req.shipTo || {};\n  if (!PROVIDER.approve) {\n    return [{ json: { statusCode: 409, body: { status: 'rejected', reason: 'No capacity (simulated)' } } }];\n  }\n  if (!to.line1 || !to.postalCode || !to.city || !to.country) {\n    return [{ json: { statusCode: 422, body: { status: 'rejected', reason: 'Incomplete delivery address' } } }];\n  }\n  const trackingNumber = `${PROVIDER.prefix}${Date.now().toString(36).toUpperCase()}${Math.random().toString(36).slice(2, 6).toUpperCase()}`;\n  return [{\n    json: {\n      statusCode: 201,\n      body: {\n        shipmentId: `shp_${trackingNumber.toLowerCase()}`,\n        status: 'approved',\n        carrier: PROVIDER.carrier,\n        service: PROVIDER.service,\n        trackingNumber,\n        trackingUrl: `https://tracking.example.com/${PROVIDER.prefix.toLowerCase()}/${trackingNumber}`,\n        estimatedDelivery: addBusinessDays(new Date(), PROVIDER.businessDays).toISOString().slice(0, 10),\n        reference: req.reference,\n      },\n    },\n  }];\n}\n\n// Mock EXPRESS delivery provider.\n// ===== Provider behaviour (edit here) =====\nconst PROVIDER = {\n  carrier: 'SwiftExpress (mock)',\n  service: 'Express',\n  prefix: 'SWX',\n  businessDays: 1,\n  approve: true, // set false to simulate a rejected booking\n};\n// ==========================================\nreturn bookShipment(PROVIDER);"
+      }
+    },
+    {
+      "id": "2d43625a-4a47-44a6-a60e-93dc653a033f",
+      "name": "Respond: express",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        480,
+        520
+      ],
+      "parameters": {
+        "respondWith": "json",
+        "responseBody": "={{ JSON.stringify($json.body) }}",
+        "options": {
+          "responseCode": "={{ $json.statusCode }}"
+        }
+      }
+    }
+  ],
+  "connections": {
+    "Webhook: warehouse order": {
+      "main": [
+        [
+          {
+            "node": "Warehouse: accept order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Warehouse: accept order": {
+      "main": [
+        [
+          {
+            "node": "Respond: accepted",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Respond: accepted": {
+      "main": [
+        [
+          {
+            "node": "Accepted?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Accepted?": {
+      "main": [
+        [
+          {
+            "node": "Wait: pick & pack",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait: pick & pack": {
+      "main": [
+        [
+          {
+            "node": "Which delivery provider?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Which delivery provider?": {
+      "main": [
+        [
+          {
+            "node": "Standard delivery API: book shipment",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Express delivery API: book shipment",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Standard delivery API: book shipment": {
+      "main": [
+        [
+          {
+            "node": "Warehouse: shipment booked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Express delivery API: book shipment": {
+      "main": [
+        [
+          {
+            "node": "Warehouse: shipment booked",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Warehouse: shipment booked": {
+      "main": [
+        [
+          {
+            "node": "Notify merchant: shipment update",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: standard shipments": {
+      "main": [
+        [
+          {
+            "node": "Standard provider: approve",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Standard provider: approve": {
+      "main": [
+        [
+          {
+            "node": "Respond: standard",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: express shipments": {
+      "main": [
+        [
+          {
+            "node": "Express provider: approve",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Express provider: approve": {
+      "main": [
+        [
+          {
+            "node": "Respond: express",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}

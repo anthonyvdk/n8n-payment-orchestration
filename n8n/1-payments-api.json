@@ -1,0 +1,1052 @@
+{
+  "name": "Payments API (orchestrator)",
+  "nodes": [
+    {
+      "id": "8148e4d1-544d-41b2-a9e8-3b7b776754c5",
+      "name": "Overview",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -520,
+        -260
+      ],
+      "parameters": {
+        "content": "## Payments API (orchestrator)\nCalled by the shop backend (Express). Three endpoints, all protected by the **Orchestrator API key** header credential:\n\n**POST /webhook/payments/route**: picks the acquirer (BRL → mock BRL acquirer, else Stripe) and runs the pre-auth risk tool for higher amounts.\n\n**POST /webhook/payments/pay**: authorizes with **manual capture** and normalizes the answer. A retryable decline (processing error, issuer unavailable, acquirer down) **fails over to the backup processor**; other declines stop. Max 3 attempts in total.\n\n**POST /webhook/payments/status**: one status vocabulary for the shop, whichever acquirer holds the payment.\n\nCapture is **not** done here: the *Acquirer events* workflow captures, holds or cancels after the post-auth risk check.\n\n### Setup\n1. Credential **Stripe test key** (type Stripe API) with your `sk_test_...` key.\n2. Credential **Orchestrator API key** (type Header Auth): name `X-Orchestrator-Key`, value = a long random string. Put the same value in the shop's `.env` as `N8N_API_KEY`.\n3. Select both credentials in the nodes that show a warning, then publish/activate.\n\n### Where to change behaviour\n- Routing rules + risk thresholds: **Route: validate & decide**\n- Block/hold score: **Risk decision**\n- Retry count/wait, failover on/off, backup processor: **Pay: prepare order**\n- Decline categories + ISO 8583 mapping: **Normalize result**",
+        "width": 440,
+        "height": 1620,
+        "color": 4
+      }
+    },
+    {
+      "id": "05ac86cc-0137-4453-aaf1-e7946696f372",
+      "name": "Route section",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        -260
+      ],
+      "parameters": {
+        "content": "### 1 · Route + pre-auth risk check",
+        "width": 1560,
+        "height": 400,
+        "color": 7
+      }
+    },
+    {
+      "id": "9c6b3453-abd8-49c3-aa61-c5aae1a2912f",
+      "name": "Webhook: route",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        -60
+      ],
+      "webhookId": "6da15a27-79c2-4664-af2b-9653a19fe920",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payments/route",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "63ad97da-e9dc-4dca-ae7f-13f2132d72da",
+      "name": "Route: validate & decide",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// ===== Routing & pre-auth risk configuration (edit here) =====\nconst CONFIG = {\n  // First matching rule wins. Rules can look at currency, country, amount, email.\n  routes: [\n    { when: (o) => o.currency === 'BRL', acquirer: 'mock_brl', reason: 'Currency is BRL → local BRL acquirer' },\n    // Future: route by shopper country, e.g.\n    // { when: (o) => o.country === 'BR', acquirer: 'mock_brl', reason: 'Brazilian shopper' },\n  ],\n  fallback: { acquirer: 'stripe', reason: 'Default route → Stripe' },\n\n  // The external risk tool is only called at or above these amounts (minor units).\n  riskThresholds: { BRL: 50000, default: 10000 }, // BRL 500.00, others 100.00\n\n  // Risk tool endpoint. Default: the mock risk API in the \"Mock services\" workflow.\n  // Swap for a real provider (MaxMind minFraud, SEON, ...) by changing the\n  // \"Risk tool: score\" node; \"Risk decision\" expects { score: 0-100, reasons: [] }.\n  riskApiPath: '/webhook/mock-risk/score',\n};\n// =============================================================\n\nconst input = $input.first().json;\nconst body = input.body || {};\nconst order = {\n  orderRef: String(body.orderRef || ''),\n  amount: Number(body.amount),\n  currency: String(body.currency || '').toUpperCase(),\n  country: String(body.country || '').toUpperCase(),\n  email: String(body.email || '').toLowerCase(),\n};\n\nif (!order.orderRef || !Number.isInteger(order.amount) || order.amount <= 0 || !/^[A-Z]{3}$/.test(order.currency)) {\n  throw new Error('Invalid route request: orderRef, integer amount (minor units) and currency are required');\n}\n\nconst rule = CONFIG.routes.find((r) => r.when(order)) || CONFIG.fallback;\nconst riskThreshold = CONFIG.riskThresholds[order.currency] ?? CONFIG.riskThresholds.default;\n\nreturn [{\n  json: {\n    ...order,\n    acquirer: rule.acquirer,\n    routeReason: rule.reason,\n    riskThreshold,\n    needsRiskCheck: order.amount >= riskThreshold,\n    riskApiUrl: baseUrlFrom(input) + CONFIG.riskApiPath,\n  },\n}];"
+      }
+    },
+    {
+      "id": "fbf9d78d-b3ca-4445-ab7d-8cf628094ef1",
+      "name": "Risk check needed?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        480,
+        -60
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.needsRiskCheck ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "ca75d9b4-8bba-470e-a507-3abbe3310007",
+      "name": "Risk tool: score",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        -160
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.riskApiUrl }}",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ orderRef: $json.orderRef, amount: $json.amount, currency: $json.currency, country: $json.country, email: $json.email }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      },
+      "notes": "External risk tool (mock by default)",
+      "notesInFlow": true
+    },
+    {
+      "id": "a3514543-119e-4868-ae42-216d3c6bd9e5",
+      "name": "Risk decision",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        -60
+      ],
+      "parameters": {
+        "jsCode": "// ===== Pre-auth risk decision (edit here) =====\nconst CONFIG = {\n  blockAtScore: 80, // block before authorization\n  holdAtScore: 50,  // authorize, but hold capture for manual review\n  onToolError: 'hold', // risk tool down: 'allow' (fail open), 'hold', or 'block' (fail closed)\n};\n// ==============================================\n\nconst order = $('Route: validate & decide').first().json;\nconst res = $input.first().json;\n\nlet risk;\nif (!order.needsRiskCheck) {\n  risk = {\n    checked: false,\n    decision: 'allow',\n    reason: `Below the risk-check threshold (${(order.riskThreshold / 100).toFixed(2)} ${order.currency})`,\n  };\n} else if (res.statusCode !== 200 || typeof res.body?.score !== 'number') {\n  risk = {\n    checked: true,\n    decision: CONFIG.onToolError,\n    score: null,\n    reasons: [`Risk tool unavailable (HTTP ${res.statusCode}), falling back to \"${CONFIG.onToolError}\"`],\n  };\n} else {\n  const { score, reasons = [], provider } = res.body;\n  risk = {\n    checked: true,\n    provider,\n    score,\n    reasons,\n    decision: score >= CONFIG.blockAtScore ? 'block' : score >= CONFIG.holdAtScore ? 'hold' : 'allow',\n  };\n}\n\nreturn [{\n  json: {\n    orderRef: order.orderRef,\n    acquirer: order.acquirer,\n    routeReason: order.routeReason,\n    risk,\n    blocked: risk.decision === 'block',\n  },\n}];"
+      }
+    },
+    {
+      "id": "36a50fc2-6289-448d-ac82-b515d05be730",
+      "name": "Respond: route",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        -60
+      ],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {}
+      }
+    },
+    {
+      "id": "9b6b75b3-f12b-47d8-ad4a-3c91f4beabd8",
+      "name": "Pay section",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        180
+      ],
+      "parameters": {
+        "content": "### 2 · Authorize (manual capture) + retry / failover loop",
+        "width": 2380,
+        "height": 680,
+        "color": 7
+      }
+    },
+    {
+      "id": "1b9ce045-0d02-40e9-aaec-b46a7882aee5",
+      "name": "Webhook: pay",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        440
+      ],
+      "webhookId": "52df9715-0c32-4f26-a313-b13458720ea9",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payments/pay",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "810415e8-f125-438d-a838-7da9628e9dc0",
+      "name": "Pay: prepare order",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        440
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\n// ===== Retry + failover policy (edit here) =====\nconst CONFIG = {\n  maxAttempts: 3,       // total attempts across all processors, only for retryable declines\n  retryWaitSeconds: 2,  // keep short: n8n Cloud caps execution time\n  failover: {\n    enabled: true,\n    backupAcquirer: 'mock_backup',\n    // Retryable declines get this many attempts on the primary before failing over.\n    // 1 = fail over straight after the first retryable decline.\n    primaryAttemptsBeforeFailover: 1,\n  },\n};\n// ===============================================\n\nconst input = $input.first().json;\nconst b = input.body || {};\nconst ctx = {\n  orderRef: String(b.orderRef || ''),\n  acquirer: b.acquirer,          // processor for the current attempt (changes on failover)\n  primaryAcquirer: b.acquirer,   // processor chosen by routing\n  amount: Number(b.amount),\n  currency: String(b.currency || '').toUpperCase(),\n  email: String(b.email || ''),\n  name: String(b.name || ''),\n  preAuthRisk: ['allow', 'hold'].includes(b.preAuthRisk) ? b.preAuthRisk : 'allow',\n  paymentMethod: String(b.paymentMethod || ''),\n  retryPaymentMethod: b.retryPaymentMethod ? String(b.retryPaymentMethod) : null,\n  maxAttempts: CONFIG.maxAttempts,\n  retryWaitSeconds: CONFIG.retryWaitSeconds,\n  failoverEnabled: CONFIG.failover.enabled,\n  backupAcquirer: CONFIG.failover.backupAcquirer,\n  primaryAttemptsBeforeFailover: CONFIG.failover.primaryAttemptsBeforeFailover,\n  failover: null,\n  baseUrl: baseUrlFrom(input),\n};\n\nif (!ctx.orderRef || !Number.isInteger(ctx.amount) || ctx.amount <= 0 || !ctx.paymentMethod) {\n  throw new Error('Invalid pay request: orderRef, integer amount and paymentMethod are required');\n}\nif (!['stripe', 'mock_brl'].includes(ctx.acquirer)) {\n  throw new Error(`Unknown acquirer \"${ctx.acquirer}\"`);\n}\n\n// Order details for fulfillment. They travel with the payment (Stripe: shipping + metadata;\n// mock processors: merchantData) so the fulfillment workflow has them once it's captured.\nconst sh = b.shipping || {};\nconst str = (v) => String(v ?? '').trim().slice(0, 100);\nctx.delivery = b.delivery === 'express' ? 'express' : 'standard';\nctx.shipping = {\n  name: str(sh.name) || ctx.name || 'Shopper',\n  line1: str(sh.line1),\n  city: str(sh.city),\n  postalCode: str(sh.postalCode),\n  country: str(sh.country).toUpperCase(),\n};\nif (!ctx.shipping.line1 || !ctx.shipping.city || !ctx.shipping.postalCode || !/^[A-Z]{2}$/.test(ctx.shipping.country)) {\n  throw new Error('Invalid pay request: shipping line1, city, postalCode and a 2-letter country are required');\n}\n\nreturn [{ json: { ...ctx, attempt: 0, attempts: [], paymentId: null } }];"
+      }
+    },
+    {
+      "id": "f23738f6-0c1a-4793-a1f8-efb70cd33961",
+      "name": "Prepare attempt",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        480,
+        440
+      ],
+      "parameters": {
+        "jsCode": "// Runs before every authorization attempt: the first try, each retry and a failover.\n// The full payment state travels in the item, so the loop needs no external storage.\nconst s = { ...$input.first().json };\ns.attempt += 1;\n\nif (s.nextAcquirer && s.nextAcquirer !== s.acquirer) {\n  // Failover: the primary's PaymentIntent / authId stays behind for reference.\n  s.primaryPaymentId = s.paymentId;\n  s.paymentId = null;\n  s.acquirer = s.nextAcquirer;\n}\ndelete s.nextAcquirer;\n\ns.paymentMethodForAttempt = s.attempt > 1 && s.retryPaymentMethod && s.acquirer === s.primaryAcquirer\n  ? s.retryPaymentMethod\n  : s.paymentMethod;\n// A new key per attempt: reusing a key would make Stripe replay the first decline.\ns.idempotencyKey = `${s.orderRef}-auth-${s.attempt}`;\nreturn [{ json: s }];"
+      }
+    },
+    {
+      "id": "1d7c1150-2aa9-4b69-a9c8-e50167ce980b",
+      "name": "Which call?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        720,
+        440
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 4,
+        "output": "={{ $json.acquirer === 'mock_backup' ? 3 : $json.acquirer === 'mock_brl' ? 2 : ($json.paymentId ? 1 : 0) }}"
+      }
+    },
+    {
+      "id": "6e795f88-ec54-4b6b-a178-9e80654d72f7",
+      "name": "Stripe: authorize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        260
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "https://api.stripe.com/v1/payment_intents",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "amount",
+              "value": "={{ $json.amount }}"
+            },
+            {
+              "name": "currency",
+              "value": "={{ $json.currency.toLowerCase() }}"
+            },
+            {
+              "name": "payment_method",
+              "value": "={{ $json.paymentMethodForAttempt }}"
+            },
+            {
+              "name": "payment_method_types[0]",
+              "value": "card"
+            },
+            {
+              "name": "capture_method",
+              "value": "manual"
+            },
+            {
+              "name": "confirm",
+              "value": "true"
+            },
+            {
+              "name": "use_stripe_sdk",
+              "value": "true"
+            },
+            {
+              "name": "description",
+              "value": "=Order {{ $json.orderRef }}"
+            },
+            {
+              "name": "metadata[order_ref]",
+              "value": "={{ $json.orderRef }}"
+            },
+            {
+              "name": "metadata[pre_auth_risk]",
+              "value": "={{ $json.preAuthRisk }}"
+            },
+            {
+              "name": "metadata[delivery_option]",
+              "value": "={{ $json.delivery }}"
+            },
+            {
+              "name": "metadata[shopper_email]",
+              "value": "={{ $json.email }}"
+            },
+            {
+              "name": "shipping[name]",
+              "value": "={{ $json.shipping.name }}"
+            },
+            {
+              "name": "shipping[address][line1]",
+              "value": "={{ $json.shipping.line1 }}"
+            },
+            {
+              "name": "shipping[address][postal_code]",
+              "value": "={{ $json.shipping.postalCode }}"
+            },
+            {
+              "name": "shipping[address][city]",
+              "value": "={{ $json.shipping.city }}"
+            },
+            {
+              "name": "shipping[address][country]",
+              "value": "={{ $json.shipping.country }}"
+            },
+            {
+              "name": "expand[0]",
+              "value": "latest_charge"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      },
+      "notes": "Create + confirm, capture_method=manual",
+      "notesInFlow": true
+    },
+    {
+      "id": "359dca15-7bd9-4b2a-a45a-37c436693029",
+      "name": "Stripe: retry (confirm)",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        440
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "=https://api.stripe.com/v1/payment_intents/{{ $json.paymentId }}/confirm",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            },
+            {
+              "name": "Idempotency-Key",
+              "value": "={{ $json.idempotencyKey }}"
+            }
+          ]
+        },
+        "sendBody": true,
+        "contentType": "form-urlencoded",
+        "bodyParameters": {
+          "parameters": [
+            {
+              "name": "payment_method",
+              "value": "={{ $json.paymentMethodForAttempt }}"
+            },
+            {
+              "name": "use_stripe_sdk",
+              "value": "true"
+            },
+            {
+              "name": "expand[0]",
+              "value": "latest_charge"
+            }
+          ]
+        },
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      },
+      "notes": "Same PaymentIntent, new attempt",
+      "notesInFlow": true
+    },
+    {
+      "id": "fa9c6ce4-5d2f-48d5-a8be-767ccb97d91c",
+      "name": "Mock BRL acquirer: authorize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        620
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-acquirer/authorize",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'scheme', token: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk, email: $json.email, delivery: $json.delivery, shipping: $json.shipping } }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      },
+      "notes": "Simulated acquirer (ISO 8583 codes)",
+      "notesInFlow": true
+    },
+    {
+      "id": "7c9c50e5-f89a-48f0-a47b-e352ac376282",
+      "name": "Backup processor: authorize",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1000,
+        780
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-backup/authorize",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ merchantReference: $json.orderRef, attempt: $json.attempt, amount: { value: $json.amount, currency: $json.currency }, paymentMethod: { type: 'forwarded', reference: $json.paymentMethodForAttempt }, notificationUrl: $json.baseUrl + '/webhook/acquirer-events/mock', merchantData: { preAuthRisk: $json.preAuthRisk, failedOverFrom: $json.primaryAcquirer, email: $json.email, delivery: $json.delivery, shipping: $json.shipping } }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      },
+      "notes": "Failover target. Production: card via network token / vault forwarding",
+      "notesInFlow": true
+    },
+    {
+      "id": "c98a65db-3a2c-456d-a297-48a5de10a02d",
+      "name": "Normalize result",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1280,
+        440
+      ],
+      "parameters": {
+        "jsCode": "// Turns any processor's answer into one model, then decides: retry, fail over or stop.\n\n// ===== Decline policy (edit here) =====\nconst POLICY = {\n  retry_same_card: ['processing_error', 'issuer_not_available', 'reenter_transaction', 'try_again_later',\n    'api_error', 'rate_limit', 'acquirer_unavailable'],\n  fix_card_details: ['incorrect_cvc', 'invalid_cvc', 'incorrect_number', 'invalid_number',\n    'invalid_expiry_month', 'invalid_expiry_year', 'incorrect_zip', 'expired_card'],\n  use_other_method: ['insufficient_funds', 'withdrawal_count_limit_exceeded', 'card_not_supported',\n    'currency_not_supported'],\n  final: ['lost_card', 'stolen_card', 'fraudulent', 'pickup_card', 'do_not_honor', 'generic_decline',\n    'card_velocity_exceeded', 'restricted_card', 'merchant_blacklist', 'call_issuer',\n    'transaction_not_allowed', 'not_permitted', 'security_violation'],\n  // Anything not listed is treated as final: never auto-retry an unknown decline.\n};\nconst ACTIONS = {\n  retry_same_card: 'retry',\n  fix_card_details: 'ask the shopper to fix their card details',\n  use_other_method: 'ask for another payment method',\n  final: 'stop',\n};\n// Stripe's guidance: don't tell the shopper the real reason for these.\nconst GENERIC_MESSAGE_CODES = ['lost_card', 'stolen_card', 'fraudulent', 'merchant_blacklist', 'pickup_card'];\n// The mock BRL acquirer answers with ISO 8583 response codes; map them to the same vocabulary.\nconst ISO8583 = {\n  '05': 'do_not_honor', '14': 'incorrect_number', '41': 'lost_card', '43': 'stolen_card',\n  '51': 'insufficient_funds', '54': 'expired_card', '57': 'transaction_not_allowed', '59': 'fraudulent',\n  '61': 'withdrawal_count_limit_exceeded', '62': 'restricted_card', '82': 'incorrect_cvc',\n  '91': 'issuer_not_available', '96': 'processing_error',\n};\n// ======================================\n\nconst s = $('Prepare attempt').first().json;\nconst res = $input.first().json; // full HTTP response: { statusCode, headers, body }\nconst body = res.body || {};\n\nlet result; // approved | requires_action | pending | declined | error\nlet code = null;\nlet message = null;\nlet adviceCode = null;\nlet paymentId = s.paymentId;\nlet clientSecret = null;\n\nif (s.acquirer === 'stripe') {\n  const pi = body.object === 'payment_intent' ? body : body.error?.payment_intent;\n  if (pi?.id) paymentId = pi.id;\n\n  if (body.object === 'payment_intent') {\n    if (['requires_capture', 'succeeded'].includes(pi.status)) result = 'approved';\n    else if (pi.status === 'requires_action') { result = 'requires_action'; clientSecret = pi.client_secret; }\n    else if (pi.status === 'processing') result = 'pending';\n    else {\n      result = 'declined';\n      code = pi.last_payment_error?.decline_code || pi.last_payment_error?.code || 'generic_decline';\n      message = pi.last_payment_error?.message || null;\n    }\n  } else if (body.error) {\n    const e = body.error;\n    result = e.type === 'card_error' ? 'declined' : 'error';\n    // For expired cards, wrong CVC and processing errors Stripe puts the reason in `code`.\n    code = e.decline_code || e.code || e.type;\n    if (e.type === 'api_error' || res.statusCode >= 500) code = 'api_error';\n    if (res.statusCode === 429) code = 'rate_limit';\n    message = e.message || null;\n    adviceCode = e.advice_code || null;\n  } else {\n    result = 'error';\n    code = 'api_error';\n    message = `Unexpected response from Stripe (HTTP ${res.statusCode})`;\n  }\n} else {\n  if (res.statusCode >= 500 || !body.status) {\n    result = 'error';\n    code = 'acquirer_unavailable';\n    message = `Acquirer returned HTTP ${res.statusCode}`;\n  } else {\n    if (body.authId) paymentId = body.authId;\n    if (body.status === 'approved') result = 'approved';\n    else if (body.status === 'pending') result = 'pending';\n    else {\n      result = 'declined';\n      code = ISO8583[body.responseCode] || 'generic_decline';\n      message = `ISO 8583 ${body.responseCode}: ${body.message}`;\n    }\n  }\n}\n\nlet category = null;\nlet action = null;\nif (code) {\n  category = Object.keys(POLICY).find((k) => POLICY[k].includes(code)) || 'final';\n  if (adviceCode === 'do_not_try_again') category = 'final';\n  action = ACTIONS[category];\n}\n// Next step for a retryable decline: fail over to the backup processor, or retry the same one.\n// Can the same payment method be sent again to the same processor?\n// - Mock acquirers: yes, they accept the same card token again (like most acquirer APIs).\n// - Stripe test tokens (pm_card_...): yes, each use creates a fresh PaymentMethod.\n// - A card the shopper just typed into the Payment Element: no, it's single-use at Stripe.\n//   Failover still works, because the backup gets the card by another route: in production a\n//   network token or a vault that forwards the card (see the \"Backup processor\" node).\nconst onBackup = s.acquirer === s.backupAcquirer;\nconst reusable = s.acquirer !== 'stripe' || /^pm_card_/.test(s.paymentMethod) || Boolean(s.retryPaymentMethod);\nconst retryable = category === 'retry_same_card' && s.attempt < s.maxAttempts;\nconst primaryDone = s.attempt >= s.primaryAttemptsBeforeFailover || !reusable;\n\nlet next = null;   // 'failover' | 'retry' | null\nif (retryable && s.failoverEnabled && !onBackup && primaryDone) next = 'failover';\nelse if (retryable && reusable) next = 'retry';\n\nlet failover = s.failover;\nlet nextAcquirer;\nif (next === 'failover') {\n  nextAcquirer = s.backupAcquirer;\n  action = `fail over to the backup processor (${s.backupAcquirer})`;\n  failover = { from: s.acquirer, to: s.backupAcquirer, afterAttempt: s.attempt, reason: code };\n} else if (next === 'retry') {\n  nextAcquirer = s.acquirer;\n} else if (category === 'retry_same_card') {\n  action = reusable || onBackup\n    ? `stop (reached ${s.maxAttempts} attempts)`\n    : 'ask the shopper to try again (single-use card, cannot be resent)';\n}\n\nconst attempts = [...s.attempts, {\n  attempt: s.attempt,\n  acquirer: s.acquirer,\n  paymentMethod: s.acquirer === s.backupAcquirer ? `forwarded:${s.paymentMethodForAttempt}` : s.paymentMethodForAttempt,\n  httpStatus: res.statusCode,\n  result,\n  code,\n  category,\n  action,\n  message,\n  at: new Date().toISOString(),\n}];\n\nlet shopperMessage = null;\nif (code) {\n  shopperMessage = GENERIC_MESSAGE_CODES.includes(code) || s.acquirer !== 'stripe' || result === 'error'\n    ? 'Your payment was declined. Please try another payment method.'\n    : message;\n}\n\nreturn [{\n  json: {\n    ...s,\n    paymentId,\n    clientSecret,\n    attempts,\n    failover,\n    nextAcquirer,\n    outcome: next ? 'retry' : result === 'approved' ? 'authorized' : result,\n    lastCode: code,\n    lastCategory: category,\n    shopperMessage,\n  },\n}];"
+      },
+      "notes": "Classify decline: retry, fail over or stop",
+      "notesInFlow": true
+    },
+    {
+      "id": "b8b0ee1e-5a1d-4c17-a72f-116f4a89ff9d",
+      "name": "Retry?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        1520,
+        440
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.outcome === 'retry' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "ae02db57-0639-4621-a96f-e5d23bedfdbb",
+      "name": "Wait before retry",
+      "type": "n8n-nodes-base.wait",
+      "typeVersion": 1.1,
+      "position": [
+        1520,
+        640
+      ],
+      "webhookId": "62261594-3fdc-48df-a8fe-8b538ab874de",
+      "parameters": {
+        "amount": "={{ $json.retryWaitSeconds }}",
+        "unit": "seconds"
+      }
+    },
+    {
+      "id": "c2a0a2a3-d7e9-4b0d-a4ee-f77eace235a9",
+      "name": "Build pay response",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1800,
+        440
+      ],
+      "parameters": {
+        "jsCode": "const s = $input.first().json;\nconst n = s.attempts.length;\nconst NAMES = { stripe: 'Stripe', mock_brl: 'the BRL acquirer', mock_backup: 'the backup processor' };\nconst fo = s.failover;\n\nconst messages = {\n  authorized: fo\n    ? `Authorized by ${NAMES[s.acquirer]} after ${NAMES[fo.from]} failed with ${fo.reason}. Funds are on hold, not captured.`\n    : 'Funds are on hold (authorized, not captured).',\n  requires_action: 'The issuer wants 3D Secure; the browser completes it.',\n  pending: 'The acquirer will send the final result by webhook.',\n  declined: `${n} attempt${n > 1 ? 's' : ''}. Last code: ${s.lastCode} (${s.lastCategory}).`,\n  error: `${n} attempt${n > 1 ? 's' : ''}. Technical error: ${s.lastCode}.`,\n};\nlet message = messages[s.outcome] || '';\nif (s.outcome === 'authorized' && s.preAuthRisk === 'hold') {\n  message += ' The pre-auth risk check asked for review, so capture will be held.';\n}\n\nreturn [{\n  json: {\n    orderRef: s.orderRef,\n    acquirer: s.acquirer,               // processor that holds the payment now\n    primaryAcquirer: s.primaryAcquirer, // processor chosen by routing\n    failover: fo,\n    outcome: s.outcome,\n    paymentId: s.paymentId,\n    clientSecret: s.outcome === 'requires_action' ? s.clientSecret : undefined,\n    decline: ['declined', 'error'].includes(s.outcome)\n      ? { code: s.lastCode, category: s.lastCategory, shopperMessage: s.shopperMessage }\n      : null,\n    attempts: s.attempts,\n    message,\n  },\n}];"
+      }
+    },
+    {
+      "id": "58de77bc-da1b-44a5-adb9-ce2c54d1ed4b",
+      "name": "Respond: pay",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        2060,
+        440
+      ],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {}
+      }
+    },
+    {
+      "id": "251a7177-921a-4407-a1ed-e9b2dee88c27",
+      "name": "Status section",
+      "type": "n8n-nodes-base.stickyNote",
+      "typeVersion": 1,
+      "position": [
+        -40,
+        900
+      ],
+      "parameters": {
+        "content": "### 3 · Status lookup",
+        "width": 1560,
+        "height": 400,
+        "color": 7
+      }
+    },
+    {
+      "id": "09eddd5e-821e-47d8-a305-872d8fa9c3bb",
+      "name": "Webhook: status",
+      "type": "n8n-nodes-base.webhook",
+      "typeVersion": 2,
+      "position": [
+        0,
+        1100
+      ],
+      "webhookId": "a85295e2-22d3-489c-ae68-c2617aab73ac",
+      "parameters": {
+        "httpMethod": "POST",
+        "path": "payments/status",
+        "authentication": "headerAuth",
+        "responseMode": "responseNode",
+        "options": {}
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      }
+    },
+    {
+      "id": "7c89fded-427b-4273-adf8-386bcb96e62d",
+      "name": "Status: prepare",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        240,
+        1100
+      ],
+      "parameters": {
+        "jsCode": "// Base URL of this n8n instance, so the workflows can call each other without\n// hard-coded hostnames. $execution.resumeUrl is built from the instance's configured\n// webhook URL (correct on n8n Cloud); the request headers are only a fallback.\nfunction baseUrlFrom(webhookItem) {\n  const resume = typeof $execution !== 'undefined' ? $execution.resumeUrl : null;\n  if (resume) return String(resume).replace(/\\/webhook-waiting\\/.*$/, '');\n  const h = webhookItem.headers || {};\n  const host = h['x-forwarded-host'] || h.host;\n  const local = /^(localhost|127\\.0\\.0\\.1)(:|$)/.test(host);\n  const proto = String(h['x-forwarded-proto'] || (local ? 'http' : 'https')).split(',')[0];\n  return `${proto}://${host}`;\n}\n\nconst input = $input.first().json;\nconst b = input.body || {};\nif (!b.paymentId || !['stripe', 'mock_brl', 'mock_backup'].includes(b.acquirer)) {\n  throw new Error('Invalid status request: acquirer and paymentId are required');\n}\nif (b.acquirer === 'stripe' && !/^pi_[A-Za-z0-9]+$/.test(b.paymentId)) {\n  throw new Error('Invalid Stripe PaymentIntent id');\n}\nreturn [{\n  json: {\n    orderRef: b.orderRef || null,\n    acquirer: b.acquirer,\n    paymentId: b.paymentId,\n    baseUrl: baseUrlFrom(input),\n  },\n}];"
+      }
+    },
+    {
+      "id": "01ccc947-427a-417d-a216-4bf09104a7a2",
+      "name": "Which acquirer?",
+      "type": "n8n-nodes-base.switch",
+      "typeVersion": 3.2,
+      "position": [
+        480,
+        1100
+      ],
+      "parameters": {
+        "mode": "expression",
+        "numberOutputs": 2,
+        "output": "={{ $json.acquirer === 'stripe' ? 0 : 1 }}"
+      }
+    },
+    {
+      "id": "3aa73c89-b7b1-49e7-aff2-d11e60b46ded",
+      "name": "Stripe: get PaymentIntent",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        1000
+      ],
+      "parameters": {
+        "method": "GET",
+        "url": "=https://api.stripe.com/v1/payment_intents/{{ $json.paymentId }}",
+        "authentication": "predefinedCredentialType",
+        "nodeCredentialType": "stripeApi",
+        "sendQuery": false,
+        "sendHeaders": true,
+        "headerParameters": {
+          "parameters": [
+            {
+              "name": "Stripe-Version",
+              "value": "2026-03-25.dahlia"
+            }
+          ]
+        },
+        "sendBody": false,
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "stripeApi": {
+          "id": "stripeTestKeyCred",
+          "name": "Stripe test key"
+        }
+      }
+    },
+    {
+      "id": "a94cc6c3-f9ab-46e3-ab34-e2e2c58a6856",
+      "name": "Mock BRL acquirer: status",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        760,
+        1200
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $json.baseUrl }}/webhook/mock-acquirer/status",
+        "authentication": "genericCredentialType",
+        "genericAuthType": "httpHeaderAuth",
+        "sendBody": true,
+        "contentType": "json",
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify({ authId: $json.paymentId }) }}",
+        "options": {
+          "response": {
+            "response": {
+              "fullResponse": true,
+              "neverError": true
+            }
+          },
+          "timeout": 30000
+        }
+      },
+      "credentials": {
+        "httpHeaderAuth": {
+          "id": "orchestratorKeyCred",
+          "name": "Orchestrator API key"
+        }
+      },
+      "notes": "BRL acquirer and backup processor",
+      "notesInFlow": true
+    },
+    {
+      "id": "1c5e71c8-e0d0-4c48-a845-66c4bb2d0a44",
+      "name": "Normalize status",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        1040,
+        1100
+      ],
+      "parameters": {
+        "jsCode": "// One status vocabulary for the shop, whichever acquirer holds the payment:\n// pending | requires_action | authorized | held_for_review | captured | canceled | declined | unknown\nconst req = $('Status: prepare').first().json;\nconst res = $input.first().json;\nconst b = res.body || {};\nconst money = (minor, cur) => `${(minor / 100).toFixed(2)} ${String(cur || '').toUpperCase()}`;\n\nlet status = 'unknown';\nlet detail = `Lookup failed (HTTP ${res.statusCode})`;\n\nif (res.statusCode === 200 && req.acquirer === 'stripe') {\n  const decision = b.metadata?.post_auth_decision;\n  const reason = b.metadata?.post_auth_reason;\n  switch (b.status) {\n    case 'requires_capture':\n      if (decision === 'hold') {\n        status = 'held_for_review';\n        detail = `Authorized ${money(b.amount_capturable, b.currency)}, capture held: ${reason}`;\n      } else {\n        status = 'authorized';\n        detail = `Authorized ${money(b.amount_capturable, b.currency)}, waiting for the post-auth check`;\n      }\n      break;\n    case 'succeeded':\n      status = 'captured';\n      detail = `Captured ${money(b.amount_received, b.currency)}${reason ? ` (${reason})` : ''}`;\n      break;\n    case 'canceled':\n      status = 'canceled';\n      detail = `Authorization released${reason ? `: ${reason}` : ` (${b.cancellation_reason || 'canceled'})`}`;\n      break;\n    case 'requires_action':\n      status = 'requires_action';\n      detail = 'Waiting for 3D Secure';\n      break;\n    case 'requires_payment_method':\n      status = 'declined';\n      detail = b.last_payment_error?.message || 'Declined';\n      break;\n    case 'processing':\n      status = 'pending';\n      detail = 'Processing';\n      break;\n    default:\n      status = b.status;\n      detail = '';\n  }\n} else if (res.statusCode === 200) {\n  status = b.status;\n  detail = b.detail;\n}\n\nreturn [{ json: { orderRef: req.orderRef, acquirer: req.acquirer, paymentId: req.paymentId, status, detail } }];"
+      }
+    },
+    {
+      "id": "4f9a1524-dcd4-4f64-a7d8-dda2a3230a9c",
+      "name": "Respond: status",
+      "type": "n8n-nodes-base.respondToWebhook",
+      "typeVersion": 1.1,
+      "position": [
+        1300,
+        1100
+      ],
+      "parameters": {
+        "respondWith": "firstIncomingItem",
+        "options": {}
+      }
+    }
+  ],
+  "connections": {
+    "Webhook: route": {
+      "main": [
+        [
+          {
+            "node": "Route: validate & decide",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Route: validate & decide": {
+      "main": [
+        [
+          {
+            "node": "Risk check needed?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk check needed?": {
+      "main": [
+        [
+          {
+            "node": "Risk tool: score",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Risk decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk tool: score": {
+      "main": [
+        [
+          {
+            "node": "Risk decision",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Risk decision": {
+      "main": [
+        [
+          {
+            "node": "Respond: route",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: pay": {
+      "main": [
+        [
+          {
+            "node": "Pay: prepare order",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Pay: prepare order": {
+      "main": [
+        [
+          {
+            "node": "Prepare attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Prepare attempt": {
+      "main": [
+        [
+          {
+            "node": "Which call?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Which call?": {
+      "main": [
+        [
+          {
+            "node": "Stripe: authorize",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stripe: retry (confirm)",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mock BRL acquirer: authorize",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Backup processor: authorize",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: authorize": {
+      "main": [
+        [
+          {
+            "node": "Normalize result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: retry (confirm)": {
+      "main": [
+        [
+          {
+            "node": "Normalize result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock BRL acquirer: authorize": {
+      "main": [
+        [
+          {
+            "node": "Normalize result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Backup processor: authorize": {
+      "main": [
+        [
+          {
+            "node": "Normalize result",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize result": {
+      "main": [
+        [
+          {
+            "node": "Retry?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Retry?": {
+      "main": [
+        [
+          {
+            "node": "Wait before retry",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Build pay response",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Wait before retry": {
+      "main": [
+        [
+          {
+            "node": "Prepare attempt",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Build pay response": {
+      "main": [
+        [
+          {
+            "node": "Respond: pay",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Webhook: status": {
+      "main": [
+        [
+          {
+            "node": "Status: prepare",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Status: prepare": {
+      "main": [
+        [
+          {
+            "node": "Which acquirer?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Which acquirer?": {
+      "main": [
+        [
+          {
+            "node": "Stripe: get PaymentIntent",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Mock BRL acquirer: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Stripe: get PaymentIntent": {
+      "main": [
+        [
+          {
+            "node": "Normalize status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Mock BRL acquirer: status": {
+      "main": [
+        [
+          {
+            "node": "Normalize status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Normalize status": {
+      "main": [
+        [
+          {
+            "node": "Respond: status",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "saveDataSuccessExecution": "all",
+    "saveManualExecutions": true
+  },
+  "pinData": {},
+  "meta": {
+    "templateCredsSetupCompleted": false
+  },
+  "tags": []
+}
